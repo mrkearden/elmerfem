@@ -136,6 +136,27 @@ SUBROUTINE ShellSolver_Init0(Model, Solver, dt, Transient)
         "Principal Coordinate Dir3[Principal Coordinate Dir3:3]")
   END IF
 
+  !----------------------------------------------------------------------------
+  ! Create variables for saving shell stresses (Top, Bottom, and Von Mises)
+  ! and stress resultants (Membrane Forces, Bending Moments, Shear Forces):
+  !----------------------------------------------------------------------------
+  IF ( GetLogical(SolverPars, 'Calculate Stresses', Found) ) THEN
+    i = 1
+    DO WHILE(.TRUE.)
+      IF ( .NOT.ListCheckPresent(SolverPars, "Exported Variable "//i2s(i)) ) EXIT
+      i = i + 1
+    END DO
+    ! Local principal frame stresses: (11, 22, 12, 13, 23, VonMises)
+    CALL ListAddString(SolverPars, "Exported Variable "//i2s(i), &
+        "Shell Stress Top[Shell Stress Top:6]")
+    i = i + 1
+    CALL ListAddString(SolverPars, "Exported Variable "//i2s(i), &
+        "Shell Stress Bottom[Shell Stress Bottom:6]")
+    i = i + 1
+    CALL ListAddString(SolverPars, "Exported Variable "//i2s(i), &
+        "Shell Resultants[Membrane Force:3 Bending Moment:3 Shear Force:2]")
+  END IF
+
   CALL ListAddLogical( SolverPars,'Shell Solver',.TRUE.)
 
   IF( GetLogical( SolverPars, 'Stability Analysis', Found ) ) THEN
@@ -864,6 +885,10 @@ SUBROUTINE ShellSolver(Model, Solver, dt, TransientSimulation)
   ! -------------------------------------------------------------------------------------
   ! PART IV: Postprocess
   ! -------------------------------------------------------------------------------------
+  IF ( GetLogical(SolverPars, 'Calculate Stresses', Found) ) THEN
+    CALL ComputeShellStresses()
+  END IF
+
   IF ( MeshDisplacementActive ) THEN
      CALL Info('ShellSolver', 'Displacing the mesh with computed displacement field', Level=4)
      CALL DisplaceMesh(Mesh, Solver % Variable % Values, 1, Solver % Variable % Perm, &
@@ -7654,6 +7679,259 @@ END SUBROUTINE RetrieveLocalFrame
   END SUBROUTINE ShellLocalMatrixCartesian
 !------------------------------------------------------------------------------
 
+!------------------------------------------------------------------------------
+  SUBROUTINE ComputeShellStresses()
+!------------------------------------------------------------------------------
+    IMPLICIT NONE
+    TYPE(Variable_t), POINTER :: StressTopVar, StressBotVar, ResVar
+    TYPE(Element_t), POINTER :: BGElement, Element => NULL(), GElement => NULL()
+    TYPE(Nodes_t) :: Nodes, PNodes
+    TYPE(ValueList_t), POINTER :: Material
+    TYPE(GaussIntegrationPoints_t) :: IP
+
+    LOGICAL :: Stat, Found, PlateBody, SphericalSurface, UseBubbles, UseShearCorrection
+    INTEGER :: k, t, p, j, n, nd, m, Family, Active, NodeIdx, PermIdx
+    INTEGER :: ReductionMethod, ReducedStrainDim
+    INTEGER, ALLOCATABLE :: NodeVisits(:)
+
+    REAL(KIND=dp), POINTER :: TaylorParams(:)
+    REAL(KIND=dp) :: PatchNodes(MaxPatchNodes,2), e1(3), e2(3), e3(3), o(3)
+    REAL(KIND=dp) :: ElemSol(6, Mesh % MaxElementDOFs)
+    REAL(KIND=dp) :: u_loc(3, Mesh % MaxElementDOFs), beta_loc(2, Mesh % MaxElementDOFs)
+    REAL(KIND=dp) :: Basis(Mesh % MaxElementDOFs + 1), dBasis(Mesh % MaxElementDOFs + 1, 3)
+    REAL(KIND=dp) :: StrainBasis(4,3), ReductionDOFsArray(4, 2 * Mesh % MaxElementDOFs + 2), DOFsTransform(3,4)
+    REAL(KIND=dp) :: PoissonRatio(MaxBGElementNodes), YoungsMod(MaxBGElementNodes), ShellThickness(MaxBGElementNodes)
+    REAL(KIND=dp) :: E, nu, h, G, Cfac, uq, vq, sq, detJ, Weight, TotalWeight
+    REAL(KIND=dp) :: eps_mem(3), kappa(3), gam_sh(2), eps_top(3), eps_bot(3)
+    REAL(KIND=dp) :: s11_t, s22_t, s12_t, s11_b, s22_b, s12_b, s13_s, s23_s
+    REAL(KIND=dp) :: S_loc(3,3), S_glob(3,3), R_gl(3,3)
+    REAL(KIND=dp) :: sig_top(6), sig_bot(6), res_vec(8)
+    REAL(KIND=dp) :: ElemTop(6), ElemBot(6), ElemRes(8)
+    REAL(KIND=dp) :: NodeTop(6, MaxBGElementNodes), NodeBot(6, MaxBGElementNodes), NodeRes(8, MaxBGElementNodes)
+
+    SAVE Element, GElement, Nodes, PNodes
+!------------------------------------------------------------------------------
+    StressTopVar => VariableGet(Mesh % Variables, 'Shell Stress Top')
+    StressBotVar => VariableGet(Mesh % Variables, 'Shell Stress Bottom')
+    ResVar       => VariableGet(Mesh % Variables, 'Shell Resultants')
+    IF (.NOT. ASSOCIATED(StressTopVar)) RETURN
+
+    StressTopVar % Values = 0.0_dp
+    IF (ASSOCIATED(StressBotVar)) StressBotVar % Values = 0.0_dp
+    IF (ASSOCIATED(ResVar)) ResVar % Values = 0.0_dp
+
+    ALLOCATE(NodeVisits(Mesh % NumberOfNodes))
+    NodeVisits = 0
+    m = 6
+
+    Active = GetNOFActive()
+    DO k = 1, Active
+      BGElement => GetActiveElement(k)
+      Family = GetElementFamily(BGElement)
+      IF (.NOT. (Family == 3 .OR. Family == 4)) CYCLE
+
+      n  = GetElementNOFNodes(BGElement)
+      nd = GetElementDOFs(Indices, BGElement)
+
+      CALL RetrieveLocalFrame(BGElement, TaylorParams, PatchNodes, e1, e2, e3, &
+          o, PlateBody, SphericalSurface, GElement)
+
+      ReductionMethod = StrainReductionMethod
+      UseBubbles = .FALSE.
+      CALL SetStrainReductionParameters(BGElement, ReductionMethod, PlateBody, &
+          ReducedStrainDim, UseBubbles, UseShearCorrection, DOFsTransform, MembraneStrains=.FALSE.)
+
+      CALL CreateLagrangeElementStructures(BGElement, nd, Element, Nodes, PNodes, GElement)
+      CALL WriteElementNodesVariables(BGElement, GElement, Element, Nodes, PNodes, PatchNodes)
+
+      Material => GetMaterial(BGElement)
+      PoissonRatio(1:n) = GetReal(Material, 'Poisson Ratio')
+      YoungsMod(1:n)    = GetReal(Material, 'Youngs Modulus')
+      ShellThickness(1:n) = GetReal(Material, 'Shell Thickness', Found)
+      IF (.NOT. Found) ShellThickness(1:n) = GetReal(Material, 'Thickness')
+
+      ! Get converged nodal solution and project onto strictly orthonormal (e1, e2, e3) frame
+      CALL GetVectorLocalSolution(ElemSol, UElement=BGElement, USolver=Solver)
+      DO j = 1, nd
+        u_loc(1, j) = DOT_PRODUCT(ElemSol(1:3, j), e1(1:3))
+        u_loc(2, j) = DOT_PRODUCT(ElemSol(1:3, j), e2(1:3))
+        u_loc(3, j) = DOT_PRODUCT(ElemSol(1:3, j), e3(1:3))
+        IF (RotateDOFs .OR. DrillingDOFs) THEN
+          ! Engineering rotations theta: director change beta = theta x e3 = (theta_2, -theta_1)
+          beta_loc(1, j) =  DOT_PRODUCT(ElemSol(4:6, j), e2(1:3))
+          beta_loc(2, j) = -DOT_PRODUCT(ElemSol(4:6, j), e1(1:3))
+        ELSE
+          ! Raw director DOFs beta in (e1, e2)
+          beta_loc(1, j) = DOT_PRODUCT(ElemSol(4:6, j), e1(1:3))
+          beta_loc(2, j) = DOT_PRODUCT(ElemSol(4:6, j), e2(1:3))
+        END IF
+      END DO
+
+      ! Orthonormal transformation matrix from local (e1, e2, e3) to global (X, Y, Z)
+      R_gl(:,1) = e1(1:3)
+      R_gl(:,2) = e2(1:3)
+      R_gl(:,3) = e3(1:3)
+
+      ElemTop = 0.0_dp
+      ElemBot = 0.0_dp
+      ElemRes = 0.0_dp
+      NodeTop(:, 1:n) = 0.0_dp
+      NodeBot(:, 1:n) = 0.0_dp
+      NodeRes(:, 1:n) = 0.0_dp
+      TotalWeight = 0.0_dp
+
+      IP = GaussPoints(BGElement)
+      DO t = 1, IP % n
+        IF (Family == 3) THEN
+          uq = -1.0_dp + 2.0_dp * IP % U(t) + IP % V(t)
+          vq = SQRT(3.0_dp) * IP % V(t)
+          sq = SQRT(3.0_dp) * 2.0_dp * IP % S(t)
+        ELSE IF (Family == 4) THEN
+          ! Evaluate at centroid (0,0) (Barlow superconvergent point) to eliminate bilinear distortion error
+          uq = 0.0_dp; vq = 0.0_dp; sq = IP % S(t)
+        ELSE
+          uq = IP % U(t); vq = IP % V(t); sq = IP % S(t)
+        END IF
+
+        stat = ReductionOperatorInfo(Element, Nodes, uq, vq, StrainBasis, &
+            ReductionMethod, ApplyPiolaTransform=.TRUE., detF=detJ, Basis=Basis, dBasis=dBasis)
+
+        h  = SUM(ShellThickness(1:n) * Basis(1:n))
+        nu = SUM(PoissonRatio(1:n)   * Basis(1:n))
+        E  = SUM(YoungsMod(1:n)      * Basis(1:n))
+        G  = E / (2.0_dp * (1.0_dp + nu))
+        Cfac = E / (1.0_dp - nu**2)
+
+        ! Physical membrane strains and bending curvatures in orthonormal (e1, e2) frame
+        eps_mem = 0.0_dp
+        kappa   = 0.0_dp
+        DO p = 1, nd
+          eps_mem(1) = eps_mem(1) + dBasis(p,1) * u_loc(1,p)
+          eps_mem(2) = eps_mem(2) + dBasis(p,2) * u_loc(2,p)
+          eps_mem(3) = eps_mem(3) + dBasis(p,2) * u_loc(1,p) + dBasis(p,1) * u_loc(2,p)
+
+          kappa(1)   = kappa(1)   + dBasis(p,1) * beta_loc(1,p)
+          kappa(2)   = kappa(2)   + dBasis(p,2) * beta_loc(2,p)
+          kappa(3)   = kappa(3)   + dBasis(p,2) * beta_loc(1,p) + dBasis(p,1) * beta_loc(2,p)
+        END DO
+
+        ! Transverse shear strains at (uq, vq)
+        gam_sh = 0.0_dp
+        DO p = 1, nd
+          gam_sh(1) = gam_sh(1) + dBasis(p,1) * u_loc(3,p) + Basis(p) * beta_loc(1,p)
+          gam_sh(2) = gam_sh(2) + dBasis(p,2) * u_loc(3,p) + Basis(p) * beta_loc(2,p)
+        END DO
+
+        ! Top (z = +h/2) and Bottom (z = -h/2) physical strains
+        eps_top = eps_mem + 0.5_dp * h * kappa
+        eps_bot = eps_mem - 0.5_dp * h * kappa
+
+        ! Local surface stresses in orthonormal (e1, e2) frame
+        s11_t = Cfac * (eps_top(1) + nu * eps_top(2))
+        s22_t = Cfac * (eps_top(2) + nu * eps_top(1))
+        s12_t = G * eps_top(3)
+
+        s11_b = Cfac * (eps_bot(1) + nu * eps_bot(2))
+        s22_b = Cfac * (eps_bot(2) + nu * eps_bot(1))
+        s12_b = G * eps_bot(3)
+
+        s13_s = G * gam_sh(1)
+        s23_s = G * gam_sh(2)
+
+        ! Rotate Top stress tensor to global coordinates (X, Y, Z)
+        S_loc = 0.0_dp
+        S_loc(1,1) = s11_t; S_loc(1,2) = s12_t
+        S_loc(2,1) = s12_t; S_loc(2,2) = s22_t
+        S_glob = MATMUL(R_gl, MATMUL(S_loc, TRANSPOSE(R_gl)))
+
+        sig_top(1) = S_glob(1,1)
+        sig_top(2) = S_glob(2,2)
+        sig_top(3) = S_glob(1,2)
+        sig_top(4) = s13_s
+        sig_top(5) = s23_s
+        sig_top(6) = SQRT(MAX(0.0_dp, s11_t**2 - s11_t*s22_t + s22_t**2 + 3.0_dp*(s12_t**2)))
+
+        ! Rotate Bottom stress tensor to global coordinates (X, Y, Z)
+        S_loc = 0.0_dp
+        S_loc(1,1) = s11_b; S_loc(1,2) = s12_b
+        S_loc(2,1) = s12_b; S_loc(2,2) = s22_b
+        S_glob = MATMUL(R_gl, MATMUL(S_loc, TRANSPOSE(R_gl)))
+
+        sig_bot(1) = S_glob(1,1)
+        sig_bot(2) = S_glob(2,2)
+        sig_bot(3) = S_glob(1,2)
+        sig_bot(4) = s13_s
+        sig_bot(5) = s23_s
+        sig_bot(6) = SQRT(MAX(0.0_dp, s11_b**2 - s11_b*s22_b + s22_b**2 + 3.0_dp*(s12_b**2)))
+
+        ! Stress resultants (N11, N22, N12, M11, M22, M12, Q1, Q2)
+        res_vec(1) = Cfac * h * (eps_mem(1) + nu * eps_mem(2))
+        res_vec(2) = Cfac * h * (eps_mem(2) + nu * eps_mem(1))
+        res_vec(3) = G * h * eps_mem(3)
+        res_vec(4) = Cfac * (h**3 / 12.0_dp) * (kappa(1) + nu * kappa(2))
+        res_vec(5) = Cfac * (h**3 / 12.0_dp) * (kappa(2) + nu * kappa(1))
+        res_vec(6) = G * (h**3 / 12.0_dp) * kappa(3)
+        res_vec(7) = G * h * gam_sh(1)
+        res_vec(8) = G * h * gam_sh(2)
+
+        Weight = detJ * sq
+        ElemTop = ElemTop + sig_top * Weight
+        ElemBot = ElemBot + sig_bot * Weight
+        ElemRes = ElemRes + res_vec * Weight
+        TotalWeight = TotalWeight + Weight
+      END DO
+
+      IF (TotalWeight > 0.0_dp) THEN
+        ElemTop = ElemTop / TotalWeight
+        ElemBot = ElemBot / TotalWeight
+        ElemRes = ElemRes / TotalWeight
+        DO j = 1, n
+          NodeTop(1:6, j) = ElemTop(1:6)
+          NodeBot(1:6, j) = ElemBot(1:6)
+          NodeRes(1:8, j) = ElemRes(1:8)
+        END DO
+
+        DO j = 1, n
+          NodeIdx = BGElement % NodeIndexes(j)
+          PermIdx = StressTopVar % Perm(NodeIdx)
+          IF (PermIdx > 0) THEN
+            StressTopVar % Values(6*(PermIdx-1)+1 : 6*PermIdx) = &
+                StressTopVar % Values(6*(PermIdx-1)+1 : 6*PermIdx) + NodeTop(1:6, j)
+            IF (ASSOCIATED(StressBotVar)) THEN
+              StressBotVar % Values(6*(PermIdx-1)+1 : 6*PermIdx) = &
+                  StressBotVar % Values(6*(PermIdx-1)+1 : 6*PermIdx) + NodeBot(1:6, j)
+            END IF
+            IF (ASSOCIATED(ResVar)) THEN
+              ResVar % Values(8*(PermIdx-1)+1 : 8*PermIdx) = &
+                  ResVar % Values(8*(PermIdx-1)+1 : 8*PermIdx) + NodeRes(1:8, j)
+            END IF
+            NodeVisits(NodeIdx) = NodeVisits(NodeIdx) + 1
+          END IF
+        END DO
+      END IF
+    END DO
+
+    ! Average nodal contributions across adjacent elements
+    DO j = 1, Mesh % NumberOfNodes
+      IF (NodeVisits(j) > 1) THEN
+        PermIdx = StressTopVar % Perm(j)
+        StressTopVar % Values(6*(PermIdx-1)+1 : 6*PermIdx) = &
+            StressTopVar % Values(6*(PermIdx-1)+1 : 6*PermIdx) / NodeVisits(j)
+        IF (ASSOCIATED(StressBotVar)) THEN
+          StressBotVar % Values(6*(PermIdx-1)+1 : 6*PermIdx) = &
+              StressBotVar % Values(6*(PermIdx-1)+1 : 6*PermIdx) / NodeVisits(j)
+        END IF
+        IF (ASSOCIATED(ResVar)) THEN
+          ResVar % Values(8*(PermIdx-1)+1 : 8*PermIdx) = &
+              ResVar % Values(8*(PermIdx-1)+1 : 8*PermIdx) / NodeVisits(j)
+        END IF
+      END IF
+    END DO
+
+    DEALLOCATE(NodeVisits)
+!------------------------------------------------------------------------------
+  END SUBROUTINE ComputeShellStresses
+!------------------------------------------------------------------------------!
 !------------------------------------------------------------------------------
 ! Create the element mapping corresponding to the principal curvature coordinates
 ! in terms of the basis which is used in the shell analysis.
