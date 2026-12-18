@@ -7789,11 +7789,11 @@ nLocDofs = DOFs * (1 + nFaceNodes)
       GlobalNodes(3) = BestM2
 
       DO k = 1, 4
-  DoFIdx(3*k - 2) = DOFs * (DispPerm(GlobalNodes(k)) - 1) + 1
-  DoFIdx(3*k - 1) = DOFs * (DispPerm(GlobalNodes(k)) - 1) + 2
-  DoFIdx(3*k)     = DOFs * (DispPerm(GlobalNodes(k)) - 1) + 3
-END DO
-
+      DoFIdx(3*k - 2) = DOFs * (DispPerm(GlobalNodes(k)) - 1) + 1
+      DoFIdx(3*k - 1) = DOFs * (DispPerm(GlobalNodes(k)) - 1) + 2
+      DoFIdx(3*k)     = DOFs * (DispPerm(GlobalNodes(k)) - 1) + 3
+      END DO
+      END IF
 ! Penalty force residual (12 entries)
 DO k = 1, 4
   f_c(3*k - 2) = -k_n * BestGn * N_vec(k) * BestN(1)
@@ -7824,7 +7824,7 @@ END DO
         END DO
       END DO
 
-IF ( ALLOCATED( SlaveNodes ) ) DEALLOCATE( SlaveNodes )
+  IF ( ALLOCATED( SlaveNodes ) ) DEALLOCATE( SlaveNodes )
   IF ( ALLOCATED( MasterSegs ) ) DEALLOCATE( MasterSegs )
 
   END DO   ! <--- closes the "DO ipair = 1, NoPairs" loop
