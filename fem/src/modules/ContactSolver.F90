@@ -7499,6 +7499,7 @@ SUBROUTINE NTSContactSolver( Model, Solver, dt, TransientSimulation )
   INTEGER :: i, j, k, DOFs
   INTEGER :: ipair, NoPairs
   CHARACTER(LEN=MAX_NAME_LEN) :: StrKey
+  INTEGER :: nFaceNodes, nLocDofs
   INTEGER :: SlaveBC, MasterBC
   INTEGER :: nS, nM1, nM2, nNodes
   INTEGER :: nElem, bStart, bCount
@@ -7546,6 +7547,12 @@ SUBROUTINE NTSContactSolver( Model, Solver, dt, TransientSimulation )
   DispPerm => DispVar % Perm
   DispVals => DispVar % Values
   DOFs     =  DispVar % DOFs
+IF ( DOFs == 2 ) THEN
+  nFaceNodes = 2
+ELSE
+  nFaceNodes = 3
+END IF
+nLocDofs = DOFs * (1 + nFaceNodes)
 
   ! Target the ElasticSolver that owns Displacement
   IF ( .NOT. ASSOCIATED( DispVar % Solver ) ) THEN
@@ -7781,43 +7788,41 @@ SUBROUTINE NTSContactSolver( Model, Solver, dt, TransientSimulation )
       GlobalNodes(2) = BestM1
       GlobalNodes(3) = BestM2
 
-      DO k = 1, 3
-        DoFIdx(2*k - 1) = DOFs * (DispPerm(GlobalNodes(k)) - 1) + 1
-        DoFIdx(2*k)     = DOFs * (DispPerm(GlobalNodes(k)) - 1) + 2
-      END DO
+      DO k = 1, 4
+  DoFIdx(3*k - 2) = DOFs * (DispPerm(GlobalNodes(k)) - 1) + 1
+  DoFIdx(3*k - 1) = DOFs * (DispPerm(GlobalNodes(k)) - 1) + 2
+  DoFIdx(3*k)     = DOFs * (DispPerm(GlobalNodes(k)) - 1) + 3
+END DO
 
-      ! Equal-and-opposite penalty force residual:
-      !   f_c = -k_n * g_n * [ n, -(1-xi)*n, -xi*n ]
-      !   Since g_n < 0, -k_n * g_n > 0 pushes Slave along +n and Master along -n.
-      DO k = 1, 3
-        f_c(2*k - 1) = -k_n * BestGn * N_vec(k) * BestNx
-        f_c(2*k)     = -k_n * BestGn * N_vec(k) * BestNy
-      END DO
+! Penalty force residual (12 entries)
+DO k = 1, 4
+  f_c(3*k - 2) = -k_n * BestGn * N_vec(k) * BestN(1)
+  f_c(3*k - 1) = -k_n * BestGn * N_vec(k) * BestN(2)
+  f_c(3*k)     = -k_n * BestGn * N_vec(k) * BestN(3)
+END DO
 
-      ! Consistent normal tangent stiffness:
-      !   K_c = k_n * (N_vec * N_vec^T) (x) (n * n^T)
-      DO j = 1, 3
-        DO k = 1, 3
-          N_mat(j, k) = k_n * N_vec(j) * N_vec(k)
-          K_c(2*j - 1, 2*k - 1) = N_mat(j, k) * BestNx * BestNx
-          K_c(2*j - 1, 2*k)     = N_mat(j, k) * BestNx * BestNy
-          K_c(2*j,     2*k - 1) = N_mat(j, k) * BestNy * BestNx
-          K_c(2*j,     2*k)     = N_mat(j, k) * BestNy * BestNy
-        END DO
+! Consistent normal tangent stiffness: K_c = k_n * (N_vec * N_vec^T) (x) (n * n^T)
+DO j = 1, 4
+  DO k = 1, 4
+    w_jk = k_n * N_vec(j) * N_vec(k)
+    DO a = 1, 3
+      DO b = 1, 3
+        K_c(3*(j-1) + a, 3*(k-1) + b) = w_jk * BestN(a) * BestN(b)
       END DO
+    END DO
+  END DO
+END DO
 
-      ! Assemble into ElasticSolver global matrix & RHS
-      ! Assemble into ElasticSolver global matrix & RHS
-      DO j = 1, 6
+! Assemble into ElasticSolver global matrix & RHS
+! nLocDofs = 6 for 2D (3 nodes * 2 DOFs), 12 for 3D tri (4 nodes * 3 DOFs)
+      DO j = 1, nLocDofs
         IF ( DoFIdx(j) < 1 .OR. DoFIdx(j) > StiffMatrix % NumberOfRows ) CYCLE
         ForceVector( DoFIdx(j) ) = ForceVector( DoFIdx(j) ) + f_c(j)
-        DO k = 1, 6
+        DO k = 1, nLocDofs
           IF ( DoFIdx(k) < 1 .OR. DoFIdx(k) > StiffMatrix % NumberOfRows ) CYCLE
           CALL AddToMatrixElement( StiffMatrix, DoFIdx(j), DoFIdx(k), K_c(j, k) )
         END DO
       END DO
-    END IF
-  END DO
 
 IF ( ALLOCATED( SlaveNodes ) ) DEALLOCATE( SlaveNodes )
   IF ( ALLOCATED( MasterSegs ) ) DEALLOCATE( MasterSegs )
