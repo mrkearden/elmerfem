@@ -7508,7 +7508,7 @@ SUBROUTINE NTSContactSolver( Model, Solver, dt, TransientSimulation )
     INTEGER :: bUnit, ios, eId, bcId, p1, p2, eType, n1, n2, n3
   CHARACTER(LEN=512) :: bFile
 
-  REAL(KIND=dp) :: k_n, SearchTol, MaxGap, MinGap
+  REAL(KIND=dp) :: k_n, MaxGap, MinGap
   REAL(KIND=dp) :: xS, yS, x1, y1, x2, y2
   REAL(KIND=dp) :: tx, ty, L_seg, L2, xi, xi_clamped
   REAL(KIND=dp) :: xP, yP, dx, dy, dist, BestDist
@@ -7526,6 +7526,22 @@ SUBROUTINE NTSContactSolver( Model, Solver, dt, TransientSimulation )
   INTEGER :: nMasterSegs, SegCount
 
   
+  REAL(KIND=dp), ALLOCATABLE :: MasterSgn(:)   ! +1/-1: orients CCW normal outward
+  REAL(KIND=dp) :: XiTol, cx, cy, mx, my, sgn, dotU, g_ref
+  REAL(KIND=dp) :: GapTol, MinGapAny, gBest
+  INTEGER :: nProj, MinActive, nForced, iBest
+  INTEGER, ALLOCATABLE :: SlM1(:), SlM2(:)
+  TYPE(Variable_t), POINTER :: GapVar, LoadVar, ForceVar
+  REAL(KIND=dp), POINTER :: GapVals(:), LoadVals(:), ForceVals(:)
+  INTEGER, POINTER :: OutPerm(:)
+  REAL(KIND=dp), ALLOCATABLE :: NodeTrib(:)
+  REAL(KIND=dp) :: Fn, Lseg
+  INTEGER :: nAll
+  REAL(KIND=dp), ALLOCATABLE :: SlGn(:), SlXi(:), SlNx(:), SlNy(:)
+  LOGICAL, ALLOCATABLE :: SlAct(:)
+  INTEGER :: par, pk, nPar, q, nBulk, nFallback
+  LOGICAL :: has1, has2, OrientOK
+
   INTEGER :: nRawSlave, nRawMaster
   INTEGER :: cHist(20), cid
   cHist = 0
@@ -7572,6 +7588,36 @@ SUBROUTINE NTSContactSolver( Model, Solver, dt, TransientSimulation )
 
 
 
+  !----------------------------------------------------------------------------
+  ! Output fields (nodal, written to the .vtu by the result output solver):
+  !   Displacement Contact Gap   signed normal gap at slave nodes (<0 = penetration)
+  !   Displacement Contact Load  contact pressure at slave nodes  (force / tributary length)
+  !   Displacement Contact Force normal contact force at slave nodes (per unit thickness)
+  ! Created once, then reset to zero at the start of every call.
+  !----------------------------------------------------------------------------
+  nAll = Mesh % NumberOfNodes
+  GapVar => VariableGet( Mesh % Variables, 'Displacement Contact Gap' )
+  IF ( .NOT. ASSOCIATED( GapVar ) ) THEN
+    ALLOCATE( OutPerm(nAll), GapVals(nAll), LoadVals(nAll), ForceVals(nAll) )
+    DO i = 1, nAll
+      OutPerm(i) = i
+    END DO
+    GapVals = 0.0_dp;  LoadVals = 0.0_dp;  ForceVals = 0.0_dp
+    CALL VariableAdd( Mesh % Variables, Mesh, Solver, 'Displacement Contact Gap',   1, GapVals,   OutPerm )
+    CALL VariableAdd( Mesh % Variables, Mesh, Solver, 'Displacement Contact Load',  1, LoadVals,  OutPerm )
+    CALL VariableAdd( Mesh % Variables, Mesh, Solver, 'Displacement Contact Force', 1, ForceVals, OutPerm )
+    GapVar => VariableGet( Mesh % Variables, 'Displacement Contact Gap' )
+  END IF
+  LoadVar  => VariableGet( Mesh % Variables, 'Displacement Contact Load' )
+  ForceVar => VariableGet( Mesh % Variables, 'Displacement Contact Force' )
+  IF ( .NOT. ASSOCIATED( GapVar ) .OR. .NOT. ASSOCIATED( LoadVar ) .OR. &
+       .NOT. ASSOCIATED( ForceVar ) ) THEN
+    CALL Fatal( 'NTSContactSolver', 'Could not create contact output variables.' )
+  END IF
+  GapVar % Values   = 0.0_dp
+  LoadVar % Values  = 0.0_dp
+  ForceVar % Values = 0.0_dp
+
   DO ipair = 1, NoPairs
     !--------------------------------------------------------------------------
     ! 2. Read contact pair configuration from Solver block
@@ -7595,10 +7641,27 @@ SUBROUTINE NTSContactSolver( Model, Solver, dt, TransientSimulation )
     IF ( .NOT. Found ) k_n = GetConstReal( Params, 'Penalty Stiffness', Found )
     IF ( .NOT. Found ) k_n = 1.0e5_dp
 
-    WRITE( StrKey, '(A,I0)' ) 'Contact Search Tolerance ', ipair
-    SearchTol = GetConstReal( Params, TRIM(StrKey), Found )
-    IF ( .NOT. Found ) SearchTol = GetConstReal( Params, 'Contact Search Tolerance', Found )
-    IF ( .NOT. Found ) SearchTol = 0.5_dp
+    WRITE( StrKey, '(A,I0)' ) 'Contact Xi Tolerance ', ipair
+    XiTol = GetConstReal( Params, TRIM(StrKey), Found )
+    IF ( .NOT. Found ) XiTol = GetConstReal( Params, 'Contact Xi Tolerance', Found )
+    IF ( .NOT. Found ) XiTol = 0.02_dp
+
+    ! Numerical tolerance for tangency (NOT a penetration-depth cutoff): a node
+    ! whose gap is within +GapTol of zero counts as touching.  Without it, bodies
+    ! that start exactly tangent (gap = 0 +/- round-off) show NO contact in the
+    ! first iteration, the master is then free to move, and it tunnels through.
+    WRITE( StrKey, '(A,I0)' ) 'Contact Activation Gap ', ipair
+    GapTol = GetConstReal( Params, TRIM(StrKey), Found )
+    IF ( .NOT. Found ) GapTol = GetConstReal( Params, 'Contact Activation Gap', Found )
+    IF ( .NOT. Found ) GapTol = 1.0e-6_dp
+
+    ! Minimum number of slave nodes kept in contact.  If fewer nodes than this
+    ! are touching/penetrating, the slave nodes with the smallest gap (that
+    ! project onto the master) are activated until the count is reached.
+    WRITE( StrKey, '(A,I0)' ) 'Minimum Active Set ', ipair
+    MinActive = GetInteger( Params, TRIM(StrKey), Found )
+    IF ( .NOT. Found ) MinActive = GetInteger( Params, 'Minimum Active Set', Found )
+    IF ( .NOT. Found ) MinActive = 0
 
     WRITE( StrKey, '(A,I0)' ) 'Flip Master Normal ', ipair
     FlipNormal = GetLogical( Params, TRIM(StrKey), Found )
@@ -7661,11 +7724,16 @@ SUBROUTINE NTSContactSolver( Model, Solver, dt, TransientSimulation )
     CLOSE(bUnit)
     CALL Warn( 'NTSContactSolver', 'Zero slave nodes or master segments found in mesh.boundary.' )
     DEALLOCATE( VisitedNode )
-    RETURN
+    CYCLE
   END IF
 
   ALLOCATE( SlaveNodes(nSlave) )
   ALLOCATE( MasterSegs(2, nMasterSegs) )
+  ALLOCATE( MasterSgn(nMasterSegs) )
+  ALLOCATE( SlM1(nSlave), SlM2(nSlave), SlGn(nSlave), SlXi(nSlave), &
+            SlNx(nSlave), SlNy(nSlave), SlAct(nSlave) )
+  nBulk = Mesh % NumberOfBulkElements
+  nFallback = 0
 
   SlaveCount = 0
   DO k = 1, nNodes
@@ -7687,15 +7755,104 @@ SUBROUTINE NTSContactSolver( Model, Solver, dt, TransientSimulation )
         SegCount = SegCount + 1
         MasterSegs(1, SegCount) = n1
         MasterSegs(2, SegCount) = n2
+
+        ! Orient this segment's normal OUTWARD from the master body using the
+        ! parent (bulk) element listed in mesh.boundary.  Boundary elements from
+        ! Gmsh/ElmerGrid are NOT guaranteed to run counter-clockwise, so a fixed
+        ! "rotate tangent 90 deg CCW" normal points the wrong way on some/all
+        ! segments, which makes non-contacting nodes look penetrated.
+        OrientOK = .FALSE.
+        par = p1
+        IF ( par < 1 .OR. par > nBulk ) par = p2
+        IF ( par >= 1 .AND. par <= nBulk ) THEN
+          Elem => Mesh % Elements(par)
+          nPar = Elem % TYPE % NumberOfNodes
+          cx = 0.0_dp;  cy = 0.0_dp
+          has1 = .FALSE.;  has2 = .FALSE.
+          DO q = 1, nPar
+            pk = Elem % NodeIndexes(q)
+            cx = cx + Mesh % Nodes % x(pk)
+            cy = cy + Mesh % Nodes % y(pk)
+            IF ( pk == n1 ) has1 = .TRUE.
+            IF ( pk == n2 ) has2 = .TRUE.
+          END DO
+          IF ( has1 .AND. has2 ) THEN     ! sanity: parent really owns this edge
+            cx = cx / nPar;  cy = cy / nPar
+            x1_0 = Mesh % Nodes % x(n1);  y1_0 = Mesh % Nodes % y(n1)
+            x2_0 = Mesh % Nodes % x(n2);  y2_0 = Mesh % Nodes % y(n2)
+            mx = 0.5_dp*(x1_0 + x2_0);  my = 0.5_dp*(y1_0 + y2_0)
+            ! CCW normal = (-ty, tx); outward if it points away from centroid
+            IF ( -(y2_0 - y1_0)*(mx - cx) + (x2_0 - x1_0)*(my - cy) < 0.0_dp ) THEN
+              MasterSgn(SegCount) = -1.0_dp
+            ELSE
+              MasterSgn(SegCount) =  1.0_dp
+            END IF
+            OrientOK = .TRUE.
+          END IF
+        END IF
+        IF ( .NOT. OrientOK ) THEN
+          nFallback = nFallback + 1
+          MasterSgn(SegCount) = 1.0_dp
+          IF ( FlipNormal ) MasterSgn(SegCount) = -1.0_dp
+        END IF
       END IF
     END IF
   END DO
   CLOSE(bUnit)
+
+  ! Tributary length of each slave node, used for contact pressure = force / length.
+  ! Linear segment: L/2 per end node.  Quadratic: L/6 per corner, 2L/3 at mid node.
+  ALLOCATE( NodeTrib(nAll) )
+  NodeTrib = 0.0_dp
+  OPEN( NEWUNIT=bUnit, FILE=TRIM(bFile), STATUS='OLD', ACTION='READ', IOSTAT=ios )
+  IF ( ios == 0 ) THEN
+    DO
+      READ( bUnit, *, IOSTAT=ios ) eId, bcId, p1, p2, eType, n1, n2
+      IF ( ios /= 0 ) EXIT
+      IF ( bcId /= SlaveBC ) CYCLE
+      IF ( eType /= 202 .AND. eType /= 203 ) CYCLE
+      n3 = 0
+      IF ( eType == 203 ) THEN
+        BACKSPACE(bUnit)
+        READ( bUnit, *, IOSTAT=ios ) eId, bcId, p1, p2, eType, n1, n2, n3
+        IF ( ios /= 0 ) EXIT
+      END IF
+      IF ( n1 < 1 .OR. n1 > nAll .OR. n2 < 1 .OR. n2 > nAll ) CYCLE
+      x1 = Mesh % Nodes % x(n1);  y1 = Mesh % Nodes % y(n1)
+      x2 = Mesh % Nodes % x(n2);  y2 = Mesh % Nodes % y(n2)
+      IF ( DispPerm(n1) > 0 ) THEN
+        x1 = x1 + DispVals( DOFs * (DispPerm(n1) - 1) + 1 )
+        y1 = y1 + DispVals( DOFs * (DispPerm(n1) - 1) + 2 )
+      END IF
+      IF ( DispPerm(n2) > 0 ) THEN
+        x2 = x2 + DispVals( DOFs * (DispPerm(n2) - 1) + 1 )
+        y2 = y2 + DispVals( DOFs * (DispPerm(n2) - 1) + 2 )
+      END IF
+      Lseg = SQRT( (x2 - x1)**2 + (y2 - y1)**2 )
+      IF ( eType == 203 .AND. n3 >= 1 .AND. n3 <= nAll ) THEN
+        NodeTrib(n1) = NodeTrib(n1) + Lseg / 6.0_dp
+        NodeTrib(n2) = NodeTrib(n2) + Lseg / 6.0_dp
+        NodeTrib(n3) = NodeTrib(n3) + 2.0_dp * Lseg / 3.0_dp
+      ELSE
+        NodeTrib(n1) = NodeTrib(n1) + 0.5_dp * Lseg
+        NodeTrib(n2) = NodeTrib(n2) + 0.5_dp * Lseg
+      END IF
+    END DO
+    CLOSE(bUnit)
+  END IF
+
+  IF ( nFallback > 0 ) THEN
+    WRITE( Message, '(A,I0,A)' ) 'Could not orient ', nFallback, &
+        ' master segments from parent elements; using Flip Master Normal.'
+    CALL Warn( 'NTSContactSolver', Message )
+  END IF
   !----------------------------------------------------------------------------
   ! 4. Node-to-Segment Projection & Symmetric Penalty Assembly
   !----------------------------------------------------------------------------
   ActiveCount = 0
+  nProj = 0
   MinGap = 1.0e30_dp
+  MinGapAny = 1.0e30_dp
 
   DO i = 1, nSlave
     nS = SlaveNodes(i)
@@ -7731,6 +7888,11 @@ SUBROUTINE NTSContactSolver( Model, Solver, dt, TransientSimulation )
 
       ! Natural coordinate xi along segment [0, 1]
       xi = ( (xS - x1)*tx + (yS - y1)*ty ) / L2
+
+      ! Node must project onto the segment (small tolerance for shared corners).
+      ! Previously the projection was clamped to the end points, so a node far
+      ! beyond a segment was still tested against that segment's infinite normal.
+      IF ( xi < -XiTol .OR. xi > 1.0_dp + XiTol ) CYCLE
       xi_clamped = MAX( 0.0_dp, MIN( 1.0_dp, xi ) )
 
       xP = x1 + xi_clamped * tx
@@ -7742,12 +7904,8 @@ SUBROUTINE NTSContactSolver( Model, Solver, dt, TransientSimulation )
 
       IF ( dist < BestDist ) THEN
         ! Outward unit normal of segment (rotate tangent 90 deg CCW)
-        nx = -ty / L_seg
-        ny =  tx / L_seg
-        IF ( FlipNormal ) THEN
-          nx = -nx
-          ny = -ny
-        END IF
+        nx = -MasterSgn(j) * ty / L_seg
+        ny =  MasterSgn(j) * tx / L_seg
 
         ! Signed gap: negative means slave penetrated past master face
         g_n = dx * nx + dy * ny
@@ -7762,15 +7920,65 @@ SUBROUTINE NTSContactSolver( Model, Solver, dt, TransientSimulation )
       END IF
     END DO
 
-    ! Check if slave node is in contact (active overclosure)
-    ! Inside the loop over slave nodes:
+    ! Store the projection result for this slave node
+    SlM1(i) = BestM1
+    SlM2(i) = BestM2
+    SlGn(i) = BestGn
+    SlXi(i) = BestXi
+    SlNx(i) = BestNx
+    SlNy(i) = BestNy
+    SlAct(i) = .FALSE.
+    IF ( BestM1 > 0 ) THEN
+      nProj = nProj + 1
+      IF ( BestGn < MinGapAny ) MinGapAny = BestGn
+      IF ( BestGn < GapTol ) THEN       ! touching or penetrating, no depth cutoff
+        SlAct(i) = .TRUE.
+        ActiveCount = ActiveCount + 1
+      END IF
+    END IF
+  END DO
 
+  ! Enforce the minimum active set: activate the closest projected nodes
+  nForced = 0
+  DO WHILE ( ActiveCount < MinActive )
+    iBest = 0
+    gBest = 1.0e30_dp
+    DO i = 1, nSlave
+      IF ( SlAct(i) .OR. SlM1(i) <= 0 ) CYCLE
+      IF ( SlGn(i) < gBest ) THEN
+        gBest = SlGn(i)
+        iBest = i
+      END IF
+    END DO
+    IF ( iBest == 0 ) EXIT
+    SlAct(iBest) = .TRUE.
+    ActiveCount = ActiveCount + 1
+    nForced = nForced + 1
+  END DO
 
-! Inside the loop over slave nodes (iSlave) and master segments (iSeg):
+  ! Fill output fields (values reflect the iterate this call was linearised about)
+  DO i = 1, nSlave
+    nS = SlaveNodes(i)
+    IF ( SlM1(i) > 0 ) GapVar % Values( nS ) = SlGn(i)
+    IF ( SlAct(i) ) THEN
+      Fn = -k_n * SlGn(i)
+      ForceVar % Values( nS ) = Fn
+      IF ( NodeTrib(nS) > 1.0e-30_dp ) LoadVar % Values( nS ) = Fn / NodeTrib(nS)
+    END IF
+  END DO
 
-    IF ( BestM1 > 0 .AND. BestGn < 0.0_dp .AND. BestDist <= SearchTol ) THEN
-      ActiveCount = ActiveCount + 1
-      IF ( BestGn < MinGap ) MinGap = BestGn
+  ! Assemble penalty contributions for every active slave node
+  DO i = 1, nSlave
+    IF ( .NOT. SlAct(i) ) CYCLE
+    nS     = SlaveNodes(i)
+    BestM1 = SlM1(i)
+    BestM2 = SlM2(i)
+    BestGn = SlGn(i)
+    BestXi = SlXi(i)
+    BestNx = SlNx(i)
+    BestNy = SlNy(i)
+    IF ( BestGn < MinGap ) MinGap = BestGn
+    IF ( .TRUE. ) THEN
 
       ! Local vector of shape weights: [ +1 (Slave), -(1-xi) (M1), -xi (M2) ]
       N_vec(1) =  1.0_dp
@@ -7789,9 +7997,20 @@ SUBROUTINE NTSContactSolver( Model, Solver, dt, TransientSimulation )
       ! Equal-and-opposite penalty force residual:
       !   f_c = -k_n * g_n * [ n, -(1-xi)*n, -xi*n ]
       !   Since g_n < 0, -k_n * g_n > 0 pushes Slave along +n and Master along -n.
+      ! The system is solved for TOTAL displacement u, and K_c*u is added to the
+      ! matrix, so the RHS must carry only the gap at zero displacement:
+      !   g(u) = g_ref + n.sum(N_k u_k)   ->   K_c u = -k_n * g_ref * N n
+      ! (Using the current gap here double counts the penetration.)
+      dotU = 0.0_dp
       DO k = 1, 3
-        f_c(2*k - 1) = -k_n * BestGn * N_vec(k) * BestNx
-        f_c(2*k)     = -k_n * BestGn * N_vec(k) * BestNy
+        dotU = dotU + N_vec(k) * ( BestNx * DispVals(DoFIdx(2*k - 1)) + &
+                                   BestNy * DispVals(DoFIdx(2*k)) )
+      END DO
+      g_ref = BestGn - dotU
+
+      DO k = 1, 3
+        f_c(2*k - 1) = -k_n * g_ref * N_vec(k) * BestNx
+        f_c(2*k)     = -k_n * g_ref * N_vec(k) * BestNy
       END DO
 
       ! Consistent normal tangent stiffness:
@@ -7819,8 +8038,16 @@ SUBROUTINE NTSContactSolver( Model, Solver, dt, TransientSimulation )
     END IF
   END DO
 
-IF ( ALLOCATED( SlaveNodes ) ) DEALLOCATE( SlaveNodes )
+  WRITE( Message, '(A,I0,A,I0,A,I0,A,I0,A,I0,A,ES11.3)' ) 'Pair ', ipair, ': ', ActiveCount, &
+      ' of ', nSlave, ' slave nodes in contact (', nProj, ' project onto master, ', nForced, &
+      ' forced by Minimum Active Set); min signed gap = ', MinGapAny
+  CALL Info( 'NTSContactSolver', Message, Level=3 )
+
+  IF ( ALLOCATED( SlaveNodes ) ) DEALLOCATE( SlaveNodes )
   IF ( ALLOCATED( MasterSegs ) ) DEALLOCATE( MasterSegs )
+  IF ( ALLOCATED( MasterSgn ) )  DEALLOCATE( MasterSgn )
+  IF ( ALLOCATED( NodeTrib ) ) DEALLOCATE( NodeTrib )
+  IF ( ALLOCATED( SlM1 ) ) DEALLOCATE( SlM1, SlM2, SlGn, SlXi, SlNx, SlNy, SlAct )
 
   END DO   ! <--- closes the "DO ipair = 1, NoPairs" loop
 

@@ -1813,7 +1813,7 @@ SUBROUTINE ElasticSolver( Model, Solver, dt, TransientSimulation )
          'Friction Direction')
 
      ! Assemble NTS penalty contact before finishing assembly and applying Dirichlet BCs
-     CALL NTSContactSolver( Model, Solver, dt, TransientSimulation )
+     CALL NTSContactSolver3D( Model, Solver, dt, TransientSimulation )
 
      CALL DefaultFinishAssembly()
 
@@ -7460,7 +7460,7 @@ END SUBROUTINE ElasticUmatStressAtIP
    END SUBROUTINE ElasticSolver_Inside_Residual
 !------------------------------------------------------------------------------
 !------------------------------------------------------------------------------
-! NodeToSegmentContact.F90
+! NodeToSegmentContact3D.F90
 !
 ! Custom Elmer FEM 2D Node-to-Segment (NTS) Penalty Contact Solver.
 !
@@ -7475,8 +7475,32 @@ END SUBROUTINE ElasticUmatStressAtIP
 ! Compile with:
 !   elmerf90 -o NodeToSegmentContact.so NodeToSegmentContact.F90
 !------------------------------------------------------------------------------
-
-SUBROUTINE NTSContactSolver( Model, Solver, dt, TransientSimulation )
+SUBROUTINE NTSContactSolver3D( Model, Solver, dt, TransientSimulation )
+  !----------------------------------------------------------------------------
+  ! 3D node-to-surface penalty contact for Elmer's ElasticSolver.
+  !
+  ! Slave nodes are projected onto master triangles (quads are split in two).
+  ! A slave node is in contact when its signed normal gap to the master surface
+  ! is below zero (plus a tiny tangency tolerance); there is NO penetration
+  ! depth cutoff.  Master normals are oriented outward using the master body's
+  ! parent element from mesh.boundary.
+  !
+  ! Solver block keywords (all optional except the boundaries); every keyword
+  ! also accepts a pair-numbered form, e.g. "Penalty Stiffness 2":
+  !   Number of Contact Pairs     = Integer 1
+  !   Slave Boundary              = Integer <bc>
+  !   Master Boundary             = Integer <bc>
+  !   Penalty Stiffness           = Real    (default 1.0e5)
+  !   Contact Xi Tolerance        = Real    (default 0.02, barycentric tolerance)
+  !   Contact Activation Gap      = Real    (default 1.0e-6, tangency tolerance)
+  !   Minimum Active Set          = Integer (default 0)
+  !   Flip Master Normal          = Logical (only used if a face cannot be
+  !                                          oriented from its parent element)
+  !
+  ! Output variables (nodal, slave nodes only):
+  !   Displacement Contact Gap, Displacement Contact Load (pressure),
+  !   Displacement Contact Force (normal force)
+  !----------------------------------------------------------------------------
   USE DefUtils
   IMPLICIT NONE
 
@@ -7489,57 +7513,43 @@ SUBROUTINE NTSContactSolver( Model, Solver, dt, TransientSimulation )
   ! Local Variables
   !----------------------------------------------------------------------------
   TYPE(Mesh_t), POINTER :: Mesh
-  TYPE(Variable_t), POINTER :: DispVar
+  TYPE(Variable_t), POINTER :: DispVar, GapVar, LoadVar, ForceVar
   TYPE(Matrix_t), POINTER :: StiffMatrix
   REAL(KIND=dp), POINTER :: ForceVector(:), DispVals(:)
-  INTEGER, POINTER :: DispPerm(:)
+  REAL(KIND=dp), POINTER :: GapVals(:), LoadVals(:), ForceVals(:)
+  INTEGER, POINTER :: DispPerm(:), OutPerm(:)
   TYPE(Element_t), POINTER :: Elem
   TYPE(ValueList_t), POINTER :: Params
 
-  INTEGER :: i, j, k, DOFs
+  INTEGER :: i, j, k, a, b, DOFs, nAll, nBulk, Phase
   INTEGER :: ipair, NoPairs
   CHARACTER(LEN=MAX_NAME_LEN) :: StrKey
-  INTEGER :: nFaceNodes, nLocDofs
   INTEGER :: SlaveBC, MasterBC
-  INTEGER :: nS, nM1, nM2, nNodes
-  INTEGER :: nElem, bStart, bCount
-  INTEGER :: GlobalNodes(4), DoFIdx(12)
-  INTEGER :: BestM1, BestM2
-  INTEGER :: ActiveCount
-    INTEGER :: bUnit, ios, eId, bcId, p1, p2, eType, n1, n2, n3
+  INTEGER :: bUnit, ios, eId, bcId, p1, p2, eType, nNd, nCorner, nn(9)
   CHARACTER(LEN=512) :: bFile
+  LOGICAL :: Found, FlipNormal, SkipPair, OrientOK, has1, has2, has3
 
-  REAL(KIND=dp) :: k_n, SearchTol, MaxGap, MinGap
-  REAL(KIND=dp) :: xS, yS, x1, y1, x2, y2, x3, y3
-  REAL(KIND=dp) :: tx, ty, L_seg, L2, xi, xi_clamped
-  REAL(KIND=dp) :: xP, yP, dx, dy, dist, BestDist, BestNz
-  REAL(KIND=dp) :: nx, ny, g_n, BestGn, BestXi, BestNx, BestNy
-  REAL(KIND=dp) :: N_vec(4), N_mat(3,3)
-  REAL(KIND=dp) :: f_c(12), K_c(12,12)
-  REAL(KIND=dp) :: AreaWeight, x1_0, y1_0, x2_0, y2_0, L_elem
-  LOGICAL :: Found, IsSlave, IsMaster, FlipNormal
+  INTEGER :: nSlave, nMasterTris, iS, iM, nTmp, nT, it, t1, t2, t3
+  INTEGER :: par, pk, nPar, nFallback, nProj, nForced, ActiveCount, MinActive, iBest
+  INTEGER :: nS, BestM1, BestM2, BestM3
+  INTEGER :: GlobalNodes(4), DoFIdx(12)
 
-  INTEGER, ALLOCATABLE :: SlaveNodes(:)
+  REAL(KIND=dp) :: k_n, XiTol, GapTol, MinGap, MinGapAny, gBest
+  REAL(KIND=dp) :: P(3), Vt(3,3), e1(3), e2(3), nv(3), ap(3), aq(3), cen(3), mid(3)
+  REAL(KIND=dp) :: Xc(3,4), dA(3), dB(3), cr(3)
+  REAL(KIND=dp) :: nlen, g_n, d00, d01, d11, d20, d21, denom
+  REAL(KIND=dp) :: wu, wv, ww, ws, dist, BestDist, BestGn
+  REAL(KIND=dp) :: BestW(3), BestN(3)
+  REAL(KIND=dp) :: Area, Fn, dotU, g_ref, sgn
+  REAL(KIND=dp) :: N_vec(4), f_c(12), K_c(12,12)
+
+  INTEGER, ALLOCATABLE :: SlaveNodes(:), MasterTris(:,:)
   LOGICAL, ALLOCATABLE :: VisitedNode(:)
-  INTEGER :: nSlave, SlaveCount
+  REAL(KIND=dp), ALLOCATABLE :: MasterSgn(:), NodeTrib(:)
 
-  INTEGER, ALLOCATABLE :: MasterSegs(:,:)
-  INTEGER :: nMasterSegs, SegCount
-  INTEGER :: a, b
-  REAL(KIND=dp) :: w_jk, BestN(3)
-  INTEGER :: nM3, BestM3
-REAL(KIND=dp) :: z1, z2, z3, zS, zP, dz, nz, nlen
-REAL(KIND=dp) :: e1x, e1y, e1z, e2x, e2y, e2z
-REAL(KIND=dp) :: apx, apy, apz, bpx, bpy, bpz, cpx, cpy, cpz
-REAL(KIND=dp) :: d1, d2, d3, d4, d5, d6, va, vb, vc, v, w, denom
-REAL(KIND=dp) :: w1, w2, w3, BestW(3)
-  INTEGER :: n4, nTmp, iS, iM, nMasterTris
-INTEGER, ALLOCATABLE :: MasterTris(:,:)
-  INTEGER :: nRawSlave, nRawMaster
-  INTEGER :: cHist(20), cid
-  cHist = 0
-  nRawSlave = 0
-  nRawMaster = 0
+  INTEGER, ALLOCATABLE :: SlM1(:), SlM2(:), SlM3(:)
+  REAL(KIND=dp), ALLOCATABLE :: SlGn(:), SlW(:,:), SlN(:,:)
+  LOGICAL, ALLOCATABLE :: SlAct(:)
 
   !----------------------------------------------------------------------------
   ! 1. Access Mesh, Displacement variable, and target ElasticSolver matrix/RHS
@@ -7549,439 +7559,481 @@ INTEGER, ALLOCATABLE :: MasterTris(:,:)
 
   DispVar => VariableGet( Mesh % Variables, 'Displacement' )
   IF ( .NOT. ASSOCIATED(DispVar) ) THEN
-    CALL Fatal( 'NTSContactSolver', 'Displacement variable not found.' )
+    CALL Fatal( 'NTSContactSolver3D', 'Displacement variable not found.' )
   END IF
 
   DispPerm => DispVar % Perm
   DispVals => DispVar % Values
   DOFs     =  DispVar % DOFs
+  IF ( DOFs < 3 ) CALL Fatal( 'NTSContactSolver3D', 'Needs a 3D displacement field (3 DOFs).' )
 
-nLocDofs = 12
-
-  ! Target the ElasticSolver that owns Displacement
   IF ( .NOT. ASSOCIATED( DispVar % Solver ) ) THEN
-    CALL Fatal( 'NTSContactSolver', 'Displacement variable has no owning Solver.' )
+    CALL Fatal( 'NTSContactSolver3D', 'Displacement variable has no owning Solver.' )
   END IF
 
   StiffMatrix => DispVar % Solver % Matrix
   ForceVector => DispVar % Solver % Matrix % RHS
 
   IF ( .NOT. ASSOCIATED(StiffMatrix) .OR. .NOT. ASSOCIATED(ForceVector) ) THEN
-    CALL Fatal( 'NTSContactSolver', 'Target Solver Matrix or RHS is not allocated.' )
+    CALL Fatal( 'NTSContactSolver3D', 'Target Solver Matrix or RHS is not allocated.' )
   END IF
 
   Params => GetSolverParams()
+  nAll  = Mesh % NumberOfNodes
+  nBulk = Mesh % NumberOfBulkElements
 
-  !----------------------------------------------------------------------------
-  ! 2. Read contact pair configuration from Solver block
-  !----------------------------------------------------------------------------
- Params => GetSolverParams()
-
-  ! Read how many contact pairs are defined (defaults to 1 if omitted)
   NoPairs = GetInteger( Params, 'Number of Contact Pairs', Found )
   IF ( .NOT. Found ) NoPairs = 1
 
+  !----------------------------------------------------------------------------
+  ! Output fields (created once, zeroed at the start of every call)
+  !----------------------------------------------------------------------------
+  GapVar => VariableGet( Mesh % Variables, 'Displacement Contact Gap' )
+  IF ( .NOT. ASSOCIATED( GapVar ) ) THEN
+    ALLOCATE( OutPerm(nAll), GapVals(nAll), LoadVals(nAll), ForceVals(nAll) )
+    DO i = 1, nAll
+      OutPerm(i) = i
+    END DO
+    GapVals = 0.0_dp;  LoadVals = 0.0_dp;  ForceVals = 0.0_dp
+    CALL VariableAdd( Mesh % Variables, Mesh, Solver, 'Displacement Contact Gap',   1, GapVals,   OutPerm )
+    CALL VariableAdd( Mesh % Variables, Mesh, Solver, 'Displacement Contact Load',  1, LoadVals,  OutPerm )
+    CALL VariableAdd( Mesh % Variables, Mesh, Solver, 'Displacement Contact Force', 1, ForceVals, OutPerm )
+    GapVar => VariableGet( Mesh % Variables, 'Displacement Contact Gap' )
+  END IF
+  LoadVar  => VariableGet( Mesh % Variables, 'Displacement Contact Load' )
+  ForceVar => VariableGet( Mesh % Variables, 'Displacement Contact Force' )
+  IF ( .NOT. ASSOCIATED( GapVar ) .OR. .NOT. ASSOCIATED( LoadVar ) .OR. &
+       .NOT. ASSOCIATED( ForceVar ) ) THEN
+    CALL Fatal( 'NTSContactSolver3D', 'Could not create contact output variables.' )
+  END IF
+  GapVar % Values   = 0.0_dp
+  LoadVar % Values  = 0.0_dp
+  ForceVar % Values = 0.0_dp
 
-
+  !----------------------------------------------------------------------------
+  ! 2. Loop over contact pairs
+  !----------------------------------------------------------------------------
   DO ipair = 1, NoPairs
-    !--------------------------------------------------------------------------
-    ! 2. Read contact pair configuration from Solver block
-    !--------------------------------------------------------------------------
+
     WRITE( StrKey, '(A,I0)' ) 'Slave Boundary ', ipair
     SlaveBC = GetInteger( Params, TRIM(StrKey), Found )
     IF ( .NOT. Found ) SlaveBC = GetInteger( Params, 'Slave Boundary', Found )
-    IF ( .NOT. Found ) THEN
-      CALL Fatal( 'NTSContactSolver', 'Missing "Slave Boundary" in Solver block.' )
-    END IF
+    IF ( .NOT. Found ) CALL Fatal( 'NTSContactSolver3D', 'Missing "Slave Boundary" in Solver block.' )
 
     WRITE( StrKey, '(A,I0)' ) 'Master Boundary ', ipair
     MasterBC = GetInteger( Params, TRIM(StrKey), Found )
     IF ( .NOT. Found ) MasterBC = GetInteger( Params, 'Master Boundary', Found )
-    IF ( .NOT. Found ) THEN
-      CALL Fatal( 'NTSContactSolver', 'Missing "Master Boundary" in Solver block.' )
-    END IF
+    IF ( .NOT. Found ) CALL Fatal( 'NTSContactSolver3D', 'Missing "Master Boundary" in Solver block.' )
 
     WRITE( StrKey, '(A,I0)' ) 'Penalty Stiffness ', ipair
     k_n = GetConstReal( Params, TRIM(StrKey), Found )
     IF ( .NOT. Found ) k_n = GetConstReal( Params, 'Penalty Stiffness', Found )
     IF ( .NOT. Found ) k_n = 1.0e5_dp
 
-    WRITE( StrKey, '(A,I0)' ) 'Contact Search Tolerance ', ipair
-    SearchTol = GetConstReal( Params, TRIM(StrKey), Found )
-    IF ( .NOT. Found ) SearchTol = GetConstReal( Params, 'Contact Search Tolerance', Found )
-    IF ( .NOT. Found ) SearchTol = 0.5_dp
+    WRITE( StrKey, '(A,I0)' ) 'Contact Xi Tolerance ', ipair
+    XiTol = GetConstReal( Params, TRIM(StrKey), Found )
+    IF ( .NOT. Found ) XiTol = GetConstReal( Params, 'Contact Xi Tolerance', Found )
+    IF ( .NOT. Found ) XiTol = 0.02_dp
+
+    ! Numerical tolerance for tangency (NOT a penetration-depth cutoff).
+    WRITE( StrKey, '(A,I0)' ) 'Contact Activation Gap ', ipair
+    GapTol = GetConstReal( Params, TRIM(StrKey), Found )
+    IF ( .NOT. Found ) GapTol = GetConstReal( Params, 'Contact Activation Gap', Found )
+    IF ( .NOT. Found ) GapTol = 1.0e-6_dp
+
+    WRITE( StrKey, '(A,I0)' ) 'Minimum Active Set ', ipair
+    MinActive = GetInteger( Params, TRIM(StrKey), Found )
+    IF ( .NOT. Found ) MinActive = GetInteger( Params, 'Minimum Active Set', Found )
+    IF ( .NOT. Found ) MinActive = 0
 
     WRITE( StrKey, '(A,I0)' ) 'Flip Master Normal ', ipair
     FlipNormal = GetLogical( Params, TRIM(StrKey), Found )
     IF ( .NOT. Found ) FlipNormal = GetLogical( Params, 'Flip Master Normal', Found )
     IF ( .NOT. Found ) FlipNormal = .FALSE.
 
-!----------------------------------------------------------------------------
-  ! 3. Collect unique Slave nodes and Master 3-node triangles directly from
-  !    mesh/mesh.boundary (supports 303 tri and 404/408 quad split into 2 tris)
-  !----------------------------------------------------------------------------
-  nNodes = Mesh % NumberOfNodes
-  ALLOCATE( VisitedNode(nNodes) )
-  VisitedNode = .FALSE.
+    !--------------------------------------------------------------------------
+    ! 3. Read slave nodes and master triangles from mesh.boundary.
+    !    Phase 1 counts, phase 2 fills (and computes slave tributary areas and
+    !    outward orientation of every master triangle).
+    !--------------------------------------------------------------------------
+    ALLOCATE( VisitedNode(nAll), NodeTrib(nAll) )
+    VisitedNode = .FALSE.
+    NodeTrib    = 0.0_dp
+    nSlave      = 0
+    nMasterTris = 0
+    iS = 0
+    iM = 0
+    nFallback = 0
+    SkipPair  = .FALSE.
 
-  bFile = TRIM(Mesh % Name) // '/mesh.boundary'
+    bFile = TRIM(Mesh % Name) // '/mesh.boundary'
+    OPEN( NEWUNIT=bUnit, FILE=TRIM(bFile), STATUS='OLD', ACTION='READ', IOSTAT=ios )
+    IF ( ios /= 0 ) CALL Fatal( 'NTSContactSolver3D', 'Could not open ' // TRIM(bFile) )
 
-  ! First pass: count unique slave nodes and master triangles
-  nSlave = 0
-  nMasterTris = 0
-  OPEN( NEWUNIT=bUnit, FILE=TRIM(bFile), STATUS='OLD', ACTION='READ', IOSTAT=ios )
-  IF ( ios /= 0 ) THEN
-    CALL Fatal( 'NTSContactSolver', 'Could not open ' // TRIM(bFile) )
-  END IF
-
-  DO
-    READ( bUnit, *, IOSTAT=ios ) eId, bcId, p1, p2, eType
-    IF ( ios /= 0 ) EXIT
-
-    IF ( eType == 303 .OR. eType == 306 ) THEN
-      BACKSPACE(bUnit)
-      READ( bUnit, *, IOSTAT=ios ) eId, bcId, p1, p2, eType, n1, n2, n3
-      IF ( ios /= 0 ) CYCLE
-      IF ( bcId == SlaveBC ) THEN
-        DO k = 1, 3
-          IF ( k == 1 ) nTmp = n1
-          IF ( k == 2 ) nTmp = n2
-          IF ( k == 3 ) nTmp = n3
-          IF ( nTmp >= 1 .AND. nTmp <= nNodes ) THEN
-            IF ( .NOT. VisitedNode(nTmp) .AND. DispPerm(nTmp) > 0 ) THEN
-              VisitedNode(nTmp) = .TRUE.
-              nSlave = nSlave + 1
-            END IF
-          END IF
-        END DO
-      ELSE IF ( bcId == MasterBC ) THEN
-        nMasterTris = nMasterTris + 1
+    DO Phase = 1, 2
+      IF ( Phase == 2 ) THEN
+        ALLOCATE( SlaveNodes(nSlave), MasterTris(3, nMasterTris), MasterSgn(nMasterTris) )
+        REWIND( bUnit )
+        VisitedNode = .FALSE.
       END IF
 
-    ELSE IF ( eType == 404 .OR. eType == 408 .OR. eType == 409 ) THEN
-      BACKSPACE(bUnit)
-      READ( bUnit, *, IOSTAT=ios ) eId, bcId, p1, p2, eType, n1, n2, n3, n4
-      IF ( ios /= 0 ) CYCLE
-      IF ( bcId == SlaveBC ) THEN
-        DO k = 1, 4
-          IF ( k == 1 ) nTmp = n1
-          IF ( k == 2 ) nTmp = n2
-          IF ( k == 3 ) nTmp = n3
-          IF ( k == 4 ) nTmp = n4
-          IF ( nTmp >= 1 .AND. nTmp <= nNodes ) THEN
-            IF ( .NOT. VisitedNode(nTmp) .AND. DispPerm(nTmp) > 0 ) THEN
-              VisitedNode(nTmp) = .TRUE.
-              nSlave = nSlave + 1
-            END IF
-          END IF
-        END DO
-      ELSE IF ( bcId == MasterBC ) THEN
-        nMasterTris = nMasterTris + 2   ! 1 quad -> 2 triangles
-      END IF
-    END IF
-  END DO
+      DO
+        READ( bUnit, *, IOSTAT=ios ) eId, bcId, p1, p2, eType
+        IF ( ios /= 0 ) EXIT
+        IF ( bcId /= SlaveBC .AND. bcId /= MasterBC ) CYCLE
 
-  IF ( nSlave == 0 .OR. nMasterTris == 0 ) THEN
-    CLOSE(bUnit)
-    CALL Warn( 'NTSContactSolver', 'Zero slave nodes or master triangles found in mesh.boundary.' )
-    DEALLOCATE( VisitedNode )
-    CYCLE
-  END IF
+        SELECT CASE ( eType )
+        CASE ( 303 );  nNd = 3;  nCorner = 3
+        CASE ( 306 );  nNd = 6;  nCorner = 3
+        CASE ( 404 );  nNd = 4;  nCorner = 4
+        CASE ( 408 );  nNd = 8;  nCorner = 4
+        CASE ( 409 );  nNd = 9;  nCorner = 4
+        CASE DEFAULT;  CYCLE
+        END SELECT
 
-  ALLOCATE( SlaveNodes(nSlave) )
-  ALLOCATE( MasterTris(3, nMasterTris) )
+        BACKSPACE( bUnit )
+        READ( bUnit, *, IOSTAT=ios ) eId, bcId, p1, p2, eType, ( nn(k), k = 1, nNd )
+        IF ( ios /= 0 ) CYCLE
+        IF ( ANY( nn(1:nNd) < 1 ) .OR. ANY( nn(1:nNd) > nAll ) ) CYCLE
 
-  ! Second pass: populate SlaveNodes and MasterTris
-  REWIND(bUnit)
-  VisitedNode = .FALSE.
-  iS = 0
-  iM = 0
-
-  DO
-    READ( bUnit, *, IOSTAT=ios ) eId, bcId, p1, p2, eType
-    IF ( ios /= 0 ) EXIT
-
-    IF ( eType == 303 .OR. eType == 306 ) THEN
-      BACKSPACE(bUnit)
-      READ( bUnit, *, IOSTAT=ios ) eId, bcId, p1, p2, eType, n1, n2, n3
-      IF ( ios /= 0 ) CYCLE
-      IF ( bcId == SlaveBC ) THEN
-        DO k = 1, 3
-          IF ( k == 1 ) nTmp = n1
-          IF ( k == 2 ) nTmp = n2
-          IF ( k == 3 ) nTmp = n3
-          IF ( nTmp >= 1 .AND. nTmp <= nNodes ) THEN
-            IF ( .NOT. VisitedNode(nTmp) .AND. DispPerm(nTmp) > 0 ) THEN
-              VisitedNode(nTmp) = .TRUE.
-              iS = iS + 1
-              SlaveNodes(iS) = nTmp
-            END IF
-          END IF
-        END DO
-      ELSE IF ( bcId == MasterBC ) THEN
-        iM = iM + 1
-        MasterTris(1, iM) = n1
-        MasterTris(2, iM) = n2
-        MasterTris(3, iM) = n3
-      END IF
-
-    ELSE IF ( eType == 404 .OR. eType == 408 .OR. eType == 409 ) THEN
-      BACKSPACE(bUnit)
-      READ( bUnit, *, IOSTAT=ios ) eId, bcId, p1, p2, eType, n1, n2, n3, n4
-      IF ( ios /= 0 ) CYCLE
-      IF ( bcId == SlaveBC ) THEN
-        DO k = 1, 4
-          IF ( k == 1 ) nTmp = n1
-          IF ( k == 2 ) nTmp = n2
-          IF ( k == 3 ) nTmp = n3
-          IF ( k == 4 ) nTmp = n4
-          IF ( nTmp >= 1 .AND. nTmp <= nNodes ) THEN
-            IF ( .NOT. VisitedNode(nTmp) .AND. DispPerm(nTmp) > 0 ) THEN
-              VisitedNode(nTmp) = .TRUE.
-              iS = iS + 1
-              SlaveNodes(iS) = nTmp
-            END IF
-          END IF
-        END DO
-      ELSE IF ( bcId == MasterBC ) THEN
-        ! Split quad (n1,n2,n3,n4) into two triangles
-        iM = iM + 1
-        MasterTris(1, iM) = n1
-        MasterTris(2, iM) = n2
-        MasterTris(3, iM) = n3
-        iM = iM + 1
-        MasterTris(1, iM) = n1
-        MasterTris(2, iM) = n3
-        MasterTris(3, iM) = n4
-      END IF
-    END IF
-  END DO
-
-  CLOSE(bUnit)
-  PRINT *, 'NTS: pair=', ipair, ' nSlave=', nSlave, ' nMasterTris=', nMasterTris, ' DOFs=', DOFs
-  DEALLOCATE( VisitedNode )
-  !----------------------------------------------------------------------------
-  ! 4. Node-to-Segment Projection & Symmetric Penalty Assembly
-  !----------------------------------------------------------------------------
-  ActiveCount = 0
-  MinGap = 1.0e30_dp
-PRINT *, 'NTS: first slave=', SlaveNodes(1), ' first tri=', MasterTris(:,1), ' DispSize=', SIZE(DispVals)
-  DO i = 1, nSlave
-    nS = SlaveNodes(i)
-
-    IF ( nS < 1 .OR. nS > nNodes ) CYCLE
-    IF ( DispPerm(nS) <= 0 ) CYCLE
-    IF ( DOFs * DispPerm(nS) > SIZE(DispVals) ) CYCLE
-    
-    ! Deformed coordinates of slave node S
-    xS = Mesh % Nodes % x(nS) + DispVals( DOFs * (DispPerm(nS) - 1) + 1 )
-    yS = Mesh % Nodes % y(nS) + DispVals( DOFs * (DispPerm(nS) - 1) + 2 )
-    zS = Mesh % Nodes % z(nS) + DispVals( DOFs * (DispPerm(nS) - 1) + 3 )
-    
-    BestDist = 1.0e30_dp
-    BestM1   = -1
-    BestM2   = -1
-    BestGn   = 1.0e30_dp
-    BestXi   = 0.0_dp
-    BestNx   = 0.0_dp
-    BestNy   = 0.0_dp
-    BestNz   = 0.0_dp
-
-    ! Find nearest deformed master segment
- BestDist = 1.0e30_dp
-    BestM1   = -1
-    BestM2   = -1
-    BestM3   = -1
-    BestGn   = 1.0e30_dp
-    BestW    = 0.0_dp
-    BestN    = 0.0_dp
-
-    DO j = 1, nMasterTris
-      nM1 = MasterTris(1, j)
-      nM2 = MasterTris(2, j)
-      nM3 = MasterTris(3, j)
-      IF ( nM1 < 1 .OR. nM1 > nNodes .OR. nM2 < 1 .OR. nM2 > nNodes .OR. nM3 < 1 .OR. nM3 > nNodes ) CYCLE
-      IF ( DispPerm(nM1) <= 0 .OR. DispPerm(nM2) <= 0 .OR. DispPerm(nM3) <= 0 ) CYCLE
-      IF ( DOFs * DispPerm(nM1) > SIZE(DispVals) .OR. &
-           DOFs * DispPerm(nM2) > SIZE(DispVals) .OR. &
-           DOFs * DispPerm(nM3) > SIZE(DispVals) ) CYCLE
-      IF ( DispPerm(nM1) <= 0 .OR. DispPerm(nM2) <= 0 .OR. DispPerm(nM3) <= 0 ) CYCLE
-
-      ! Deformed coordinates of triangle vertices A, B, C
-      x1 = Mesh % Nodes % x(nM1) + DispVals( DOFs * (DispPerm(nM1) - 1) + 1 )
-      y1 = Mesh % Nodes % y(nM1) + DispVals( DOFs * (DispPerm(nM1) - 1) + 2 )
-      z1 = Mesh % Nodes % z(nM1) + DispVals( DOFs * (DispPerm(nM1) - 1) + 3 )
-
-      x2 = Mesh % Nodes % x(nM2) + DispVals( DOFs * (DispPerm(nM2) - 1) + 1 )
-      y2 = Mesh % Nodes % y(nM2) + DispVals( DOFs * (DispPerm(nM2) - 1) + 2 )
-      z2 = Mesh % Nodes % z(nM2) + DispVals( DOFs * (DispPerm(nM2) - 1) + 3 )
-
-      x3 = Mesh % Nodes % x(nM3) + DispVals( DOFs * (DispPerm(nM3) - 1) + 1 )
-      y3 = Mesh % Nodes % y(nM3) + DispVals( DOFs * (DispPerm(nM3) - 1) + 2 )
-      z3 = Mesh % Nodes % z(nM3) + DispVals( DOFs * (DispPerm(nM3) - 1) + 3 )
-      
-      ! Fast AABB rejection before exact triangle projection
-      IF ( xS < MIN(x1,x2,x3) - SearchTol .OR. xS > MAX(x1,x2,x3) + SearchTol ) CYCLE
-      IF ( yS < MIN(y1,y2,y3) - SearchTol .OR. yS > MAX(y1,y2,y3) + SearchTol ) CYCLE
-      IF ( zS < MIN(z1,z2,z3) - SearchTol .OR. zS > MAX(z1,z2,z3) + SearchTol ) CYCLE
-
-      ! Edge vectors e1 = B - A, e2 = C - A
-      e1x = x2 - x1;  e1y = y2 - y1;  e1z = z2 - z1
-      e2x = x3 - x1;  e2y = y3 - y1;  e2z = z3 - z1
-
-      ! Outward unit normal n = (e1 x e2) / |e1 x e2|
-      nx = e1y * e2z - e1z * e2y
-      ny = e1z * e2x - e1x * e2z
-      nz = e1x * e2y - e1y * e2x
-      nlen = SQRT( nx*nx + ny*ny + nz*nz )
-      IF ( nlen <= 1.0e-24_dp ) CYCLE
-      nx = nx / nlen;  ny = ny / nlen;  nz = nz / nlen
-      IF ( FlipNormal ) THEN
-        nx = -nx;  ny = -ny;  nz = -nz
-      END IF
-
-      ! Closest point on triangle ABC to slave point P=(xS,yS,zS) -> barycentric (w1, w2, w3)
-      apx = xS - x1;  apy = yS - y1;  apz = zS - z1
-      d1 = e1x * apx + e1y * apy + e1z * apz
-      d2 = e2x * apx + e2y * apy + e2z * apz
-
-      IF ( d1 <= 0.0_dp .AND. d2 <= 0.0_dp ) THEN
-        w1 = 1.0_dp;  w2 = 0.0_dp;  w3 = 0.0_dp
-      ELSE
-        bpx = xS - x2;  bpy = yS - y2;  bpz = zS - z2
-        d3 = e1x * bpx + e1y * bpy + e1z * bpz
-        d4 = e2x * bpx + e2y * bpy + e2z * bpz
-        IF ( d3 >= 0.0_dp .AND. d4 <= d3 ) THEN
-          w1 = 0.0_dp;  w2 = 1.0_dp;  w3 = 0.0_dp
-        ELSE
-          vc = d1 * d4 - d3 * d2
-          IF ( vc <= 0.0_dp .AND. d1 >= 0.0_dp .AND. d3 <= 0.0_dp ) THEN
-            v = d1 / (d1 - d3)
-            w1 = 1.0_dp - v;  w2 = v;  w3 = 0.0_dp
-          ELSE
-            cpx = xS - x3;  cpy = yS - y3;  cpz = zS - z3
-            d5 = e1x * cpx + e1y * cpy + e1z * cpz
-            d6 = e2x * cpx + e2y * cpy + e2z * cpz
-            IF ( d6 >= 0.0_dp .AND. d5 <= d6 ) THEN
-              w1 = 0.0_dp;  w2 = 0.0_dp;  w3 = 1.0_dp
+        IF ( bcId == SlaveBC ) THEN
+          !--- slave face: tributary area (phase 2) and node list
+          IF ( Phase == 2 ) THEN
+            DO k = 1, nCorner
+              pk = nn(k)
+              Xc(1,k) = Mesh % Nodes % x(pk)
+              Xc(2,k) = Mesh % Nodes % y(pk)
+              Xc(3,k) = Mesh % Nodes % z(pk)
+              IF ( DispPerm(pk) > 0 ) THEN
+                Xc(1,k) = Xc(1,k) + DispVals( DOFs * (DispPerm(pk) - 1) + 1 )
+                Xc(2,k) = Xc(2,k) + DispVals( DOFs * (DispPerm(pk) - 1) + 2 )
+                Xc(3,k) = Xc(3,k) + DispVals( DOFs * (DispPerm(pk) - 1) + 3 )
+              END IF
+            END DO
+            IF ( nCorner == 3 ) THEN
+              dA = Xc(:,2) - Xc(:,1)
+              dB = Xc(:,3) - Xc(:,1)
             ELSE
-              vb = d5 * d2 - d1 * d6
-              IF ( vb <= 0.0_dp .AND. d2 >= 0.0_dp .AND. d6 <= 0.0_dp ) THEN
-                w = d2 / (d2 - d6)
-                w1 = 1.0_dp - w;  w2 = 0.0_dp;  w3 = w
+              dA = Xc(:,3) - Xc(:,1)      ! quad area = 0.5 |diag1 x diag2|
+              dB = Xc(:,4) - Xc(:,2)
+            END IF
+            cr(1) = dA(2)*dB(3) - dA(3)*dB(2)
+            cr(2) = dA(3)*dB(1) - dA(1)*dB(3)
+            cr(3) = dA(1)*dB(2) - dA(2)*dB(1)
+            Area = 0.5_dp * SQRT( SUM( cr*cr ) )
+            ! Equal share per element node (exact for linear faces,
+            ! approximate for quadratic faces)
+            DO k = 1, nNd
+              NodeTrib( nn(k) ) = NodeTrib( nn(k) ) + Area / REAL( nNd, dp )
+            END DO
+          END IF
+
+          DO k = 1, nNd
+            nTmp = nn(k)
+            IF ( VisitedNode(nTmp) .OR. DispPerm(nTmp) <= 0 ) CYCLE
+            VisitedNode(nTmp) = .TRUE.
+            IF ( Phase == 1 ) THEN
+              nSlave = nSlave + 1
+            ELSE
+              iS = iS + 1
+              SlaveNodes(iS) = nTmp
+            END IF
+          END DO
+
+        ELSE
+          !--- master face: one triangle (tri) or two (quad split)
+          nT = 1
+          IF ( nCorner == 4 ) nT = 2
+          IF ( Phase == 1 ) THEN
+            nMasterTris = nMasterTris + nT
+          ELSE
+            DO it = 1, nT
+              IF ( it == 1 ) THEN
+                t1 = nn(1);  t2 = nn(2);  t3 = nn(3)
               ELSE
-                va = d3 * d6 - d5 * d4
-                IF ( va <= 0.0_dp .AND. (d4 - d3) >= 0.0_dp .AND. (d5 - d6) >= 0.0_dp ) THEN
-                  w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
-                  w1 = 0.0_dp;  w2 = 1.0_dp - w;  w3 = w
-                ELSE
-                  denom = 1.0_dp / (va + vb + vc)
-                  v = vb * denom
-                  w = vc * denom
-                  w1 = 1.0_dp - v - w;  w2 = v;  w3 = w
+                t1 = nn(1);  t2 = nn(3);  t3 = nn(4)
+              END IF
+              iM = iM + 1
+              MasterTris(1, iM) = t1
+              MasterTris(2, iM) = t2
+              MasterTris(3, iM) = t3
+
+              ! Orient this triangle's normal OUTWARD from the master body using
+              ! the parent (bulk) element.  e1 x e2 depends on node order, which
+              ! is not consistent in mesh.boundary, so it cannot be trusted.
+              OrientOK = .FALSE.
+              par = p1
+              IF ( par < 1 .OR. par > nBulk ) par = p2
+              IF ( par >= 1 .AND. par <= nBulk ) THEN
+                Elem => Mesh % Elements(par)
+                nPar = Elem % TYPE % NumberOfNodes
+                cen = 0.0_dp
+                has1 = .FALSE.;  has2 = .FALSE.;  has3 = .FALSE.
+                DO k = 1, nPar
+                  pk = Elem % NodeIndexes(k)
+                  cen(1) = cen(1) + Mesh % Nodes % x(pk)
+                  cen(2) = cen(2) + Mesh % Nodes % y(pk)
+                  cen(3) = cen(3) + Mesh % Nodes % z(pk)
+                  IF ( pk == t1 ) has1 = .TRUE.
+                  IF ( pk == t2 ) has2 = .TRUE.
+                  IF ( pk == t3 ) has3 = .TRUE.
+                END DO
+                IF ( has1 .AND. has2 .AND. has3 ) THEN
+                  cen = cen / REAL( nPar, dp )
+                  Vt(1,1) = Mesh % Nodes % x(t1);  Vt(2,1) = Mesh % Nodes % y(t1);  Vt(3,1) = Mesh % Nodes % z(t1)
+                  Vt(1,2) = Mesh % Nodes % x(t2);  Vt(2,2) = Mesh % Nodes % y(t2);  Vt(3,2) = Mesh % Nodes % z(t2)
+                  Vt(1,3) = Mesh % Nodes % x(t3);  Vt(2,3) = Mesh % Nodes % y(t3);  Vt(3,3) = Mesh % Nodes % z(t3)
+                  e1 = Vt(:,2) - Vt(:,1)
+                  e2 = Vt(:,3) - Vt(:,1)
+                  nv(1) = e1(2)*e2(3) - e1(3)*e2(2)
+                  nv(2) = e1(3)*e2(1) - e1(1)*e2(3)
+                  nv(3) = e1(1)*e2(2) - e1(2)*e2(1)
+                  mid = ( Vt(:,1) + Vt(:,2) + Vt(:,3) ) / 3.0_dp
+                  IF ( DOT_PRODUCT( nv, mid - cen ) < 0.0_dp ) THEN
+                    MasterSgn(iM) = -1.0_dp
+                  ELSE
+                    MasterSgn(iM) =  1.0_dp
+                  END IF
+                  OrientOK = .TRUE.
                 END IF
               END IF
-            END IF
+              IF ( .NOT. OrientOK ) THEN
+                nFallback = nFallback + 1
+                MasterSgn(iM) = 1.0_dp
+                IF ( FlipNormal ) MasterSgn(iM) = -1.0_dp
+              END IF
+            END DO
           END IF
         END IF
+      END DO   ! read loop
+
+      IF ( Phase == 1 .AND. ( nSlave == 0 .OR. nMasterTris == 0 ) ) THEN
+        SkipPair = .TRUE.
+        EXIT
       END IF
+    END DO     ! Phase
 
-      xP = w1 * x1 + w2 * x2 + w3 * x3
-      yP = w1 * y1 + w2 * y2 + w3 * y3
-      zP = w1 * z1 + w2 * z2 + w3 * z3
+    CLOSE( bUnit )
+    DEALLOCATE( VisitedNode )
 
-      dx = xS - xP;  dy = yS - yP;  dz = zS - zP
-      dist = SQRT( dx*dx + dy*dy + dz*dz )
+    IF ( SkipPair ) THEN
+      CALL Warn( 'NTSContactSolver3D', 'Zero slave nodes or master triangles found in mesh.boundary.' )
+      DEALLOCATE( NodeTrib )
+      CYCLE
+    END IF
 
-      IF ( dist < BestDist ) THEN
-        g_n = dx * nx + dy * ny + dz * nz
+    IF ( nFallback > 0 ) THEN
+      WRITE( Message, '(A,I0,A)' ) 'Could not orient ', nFallback, &
+          ' master triangles from parent elements; using Flip Master Normal.'
+      CALL Warn( 'NTSContactSolver3D', Message )
+    END IF
 
-        BestDist = dist
-        BestM1   = nM1
-        BestM2   = nM2
-        BestM3   = nM3
-        BestGn   = g_n
-        BestW(1) = w1
-        BestW(2) = w2
-        BestW(3) = w3
-        BestN(1) = nx
-        BestN(2) = ny
-        BestN(3) = nz
+    ALLOCATE( SlM1(nSlave), SlM2(nSlave), SlM3(nSlave), SlGn(nSlave), &
+              SlW(3,nSlave), SlN(3,nSlave), SlAct(nSlave) )
+
+    !--------------------------------------------------------------------------
+    ! 4a. Projection of every slave node onto the master triangles
+    !--------------------------------------------------------------------------
+    ActiveCount = 0
+    nProj       = 0
+    MinGap      = 1.0e30_dp
+    MinGapAny   = 1.0e30_dp
+
+    DO i = 1, nSlave
+      nS = SlaveNodes(i)
+      P(1) = Mesh % Nodes % x(nS) + DispVals( DOFs * (DispPerm(nS) - 1) + 1 )
+      P(2) = Mesh % Nodes % y(nS) + DispVals( DOFs * (DispPerm(nS) - 1) + 2 )
+      P(3) = Mesh % Nodes % z(nS) + DispVals( DOFs * (DispPerm(nS) - 1) + 3 )
+
+      BestDist = 1.0e30_dp
+      BestM1 = -1;  BestM2 = -1;  BestM3 = -1
+      BestGn = 1.0e30_dp
+      BestW  = 0.0_dp
+      BestN  = 0.0_dp
+
+      DO j = 1, nMasterTris
+        IF ( DispPerm( MasterTris(1,j) ) <= 0 .OR. DispPerm( MasterTris(2,j) ) <= 0 .OR. &
+             DispPerm( MasterTris(3,j) ) <= 0 ) CYCLE
+
+        DO k = 1, 3
+          pk = MasterTris(k, j)
+          Vt(1,k) = Mesh % Nodes % x(pk) + DispVals( DOFs * (DispPerm(pk) - 1) + 1 )
+          Vt(2,k) = Mesh % Nodes % y(pk) + DispVals( DOFs * (DispPerm(pk) - 1) + 2 )
+          Vt(3,k) = Mesh % Nodes % z(pk) + DispVals( DOFs * (DispPerm(pk) - 1) + 3 )
+        END DO
+
+        e1 = Vt(:,2) - Vt(:,1)
+        e2 = Vt(:,3) - Vt(:,1)
+        nv(1) = e1(2)*e2(3) - e1(3)*e2(2)
+        nv(2) = e1(3)*e2(1) - e1(1)*e2(3)
+        nv(3) = e1(1)*e2(2) - e1(2)*e2(1)
+        nlen = SQRT( SUM( nv*nv ) )
+        IF ( nlen <= 1.0e-24_dp ) CYCLE
+        nv = MasterSgn(j) * nv / nlen          ! outward unit normal
+
+        ! Signed normal gap and in-plane projection of the slave point
+        ap  = P - Vt(:,1)
+        g_n = DOT_PRODUCT( ap, nv )
+        aq  = ap - g_n * nv
+
+        d00 = DOT_PRODUCT( e1, e1 )
+        d01 = DOT_PRODUCT( e1, e2 )
+        d11 = DOT_PRODUCT( e2, e2 )
+        d20 = DOT_PRODUCT( aq, e1 )
+        d21 = DOT_PRODUCT( aq, e2 )
+        denom = d00 * d11 - d01 * d01
+        IF ( ABS( denom ) <= 1.0e-30_dp ) CYCLE
+
+        wv = ( d11 * d20 - d01 * d21 ) / denom
+        ww = ( d00 * d21 - d01 * d20 ) / denom
+        wu = 1.0_dp - wv - ww
+
+        ! The node must project onto the triangle (small tolerance for shared
+        ! edges).  Otherwise the gap would be measured along the normal of a
+        ! triangle the node does not actually face.
+        IF ( wu < -XiTol .OR. wv < -XiTol .OR. ww < -XiTol ) CYCLE
+
+        wu = MAX( 0.0_dp, wu );  wv = MAX( 0.0_dp, wv );  ww = MAX( 0.0_dp, ww )
+        ws = wu + wv + ww
+        wu = wu / ws;  wv = wv / ws;  ww = ww / ws
+
+        cr = wu * Vt(:,1) + wv * Vt(:,2) + ww * Vt(:,3)
+        dist = SQRT( SUM( ( P - cr )**2 ) )
+
+        IF ( dist < BestDist ) THEN
+          BestDist = dist
+          BestM1 = MasterTris(1,j)
+          BestM2 = MasterTris(2,j)
+          BestM3 = MasterTris(3,j)
+          BestGn = g_n
+          BestW(1) = wu;  BestW(2) = wv;  BestW(3) = ww
+          BestN = nv
+        END IF
+      END DO
+
+      SlM1(i) = BestM1
+      SlM2(i) = BestM2
+      SlM3(i) = BestM3
+      SlGn(i) = BestGn
+      SlW(:,i) = BestW
+      SlN(:,i) = BestN
+      SlAct(i) = .FALSE.
+      IF ( BestM1 > 0 ) THEN
+        nProj = nProj + 1
+        IF ( BestGn < MinGapAny ) MinGapAny = BestGn
+        IF ( BestGn < GapTol ) THEN       ! touching or penetrating, no depth cutoff
+          SlAct(i) = .TRUE.
+          ActiveCount = ActiveCount + 1
+        END IF
       END IF
     END DO
 
-    ! Check if slave node is in contact (active overclosure)
-    ! Inside the loop over slave nodes:
-
-
-! Inside the loop over slave nodes (iSlave) and master segments (iSeg):
-
-    IF ( BestM1 > 0 .AND. BestGn < 0.0_dp .AND. BestDist <= SearchTol ) THEN
+    !--------------------------------------------------------------------------
+    ! 4b. Minimum active set: activate the closest projected nodes
+    !--------------------------------------------------------------------------
+    nForced = 0
+    DO WHILE ( ActiveCount < MinActive )
+      iBest = 0
+      gBest = 1.0e30_dp
+      DO i = 1, nSlave
+        IF ( SlAct(i) .OR. SlM1(i) <= 0 ) CYCLE
+        IF ( SlGn(i) < gBest ) THEN
+          gBest = SlGn(i)
+          iBest = i
+        END IF
+      END DO
+      IF ( iBest == 0 ) EXIT
+      SlAct(iBest) = .TRUE.
       ActiveCount = ActiveCount + 1
-      IF ( BestGn < MinGap ) MinGap = BestGn
+      nForced = nForced + 1
+    END DO
 
-      ! Local vector of shape weights: [ +1 (Slave), -(1-xi) (M1), -xi (M2) ]
+    !--------------------------------------------------------------------------
+    ! 4c. Output fields (reflect the iterate this call is linearised about)
+    !--------------------------------------------------------------------------
+    DO i = 1, nSlave
+      nS = SlaveNodes(i)
+      IF ( SlM1(i) > 0 ) GapVar % Values( nS ) = SlGn(i)
+      IF ( SlAct(i) ) THEN
+        Fn = -k_n * SlGn(i)
+        ForceVar % Values( nS ) = Fn
+        IF ( NodeTrib(nS) > 1.0e-30_dp ) LoadVar % Values( nS ) = Fn / NodeTrib(nS)
+      END IF
+    END DO
+
+    !--------------------------------------------------------------------------
+    ! 4d. Penalty assembly for every active slave node
+    !--------------------------------------------------------------------------
+    DO i = 1, nSlave
+      IF ( .NOT. SlAct(i) ) CYCLE
+      nS = SlaveNodes(i)
+      IF ( SlGn(i) < MinGap ) MinGap = SlGn(i)
+
       N_vec(1) =  1.0_dp
-      N_vec(2) = -BestW(1)
-      N_vec(3) = -BestW(2)
-      N_vec(4) = -BestW(3)
+      N_vec(2) = -SlW(1,i)
+      N_vec(3) = -SlW(2,i)
+      N_vec(4) = -SlW(3,i)
 
       GlobalNodes(1) = nS
-      GlobalNodes(2) = BestM1
-      GlobalNodes(3) = BestM2
-      GlobalNodes(4) = BestM3
+      GlobalNodes(2) = SlM1(i)
+      GlobalNodes(3) = SlM2(i)
+      GlobalNodes(4) = SlM3(i)
 
       DO k = 1, 4
-  DoFIdx(3*k - 2) = DOFs * (DispPerm(GlobalNodes(k)) - 1) + 1
-  DoFIdx(3*k - 1) = DOFs * (DispPerm(GlobalNodes(k)) - 1) + 2
-  DoFIdx(3*k)     = DOFs * (DispPerm(GlobalNodes(k)) - 1) + 3
-END DO
-
-! Penalty force residual (12 entries)
-DO k = 1, 4
-  f_c(3*k - 2) = -k_n * BestGn * N_vec(k) * BestN(1)
-  f_c(3*k - 1) = -k_n * BestGn * N_vec(k) * BestN(2)
-  f_c(3*k)     = -k_n * BestGn * N_vec(k) * BestN(3)
-END DO
-
-BestN(1) = BestNx
-BestN(2) = BestNy
-BestN(3) = BestNz   ! (or 0.0_dp if testing in 2D)
-PRINT *, 'NTS: assembly done, ActiveCount=', ActiveCount
-! Consistent normal tangent stiffness: K_c = k_n * (N_vec * N_vec^T) (x) (n * n^T)
-DO j = 1, 4
-  DO k = 1, 4
-    w_jk = k_n * N_vec(j) * N_vec(k)
-    DO a = 1, 3
-      DO b = 1, 3
-        K_c(3*(j-1) + a, 3*(k-1) + b) = w_jk * BestN(a) * BestN(b)
+        DO a = 1, 3
+          DoFIdx( 3*(k-1) + a ) = DOFs * ( DispPerm( GlobalNodes(k) ) - 1 ) + a
+        END DO
       END DO
-    END DO
-  END DO
-END DO
 
-! Assemble into ElasticSolver global matrix & RHS
-      ! nLocDofs = 6 for 2D (3 nodes * 2 DOFs), 12 for 3D tri (4 nodes * 3 DOFs)
-      PRINT *, 'NTS: assembling slave=', nS, ' BestM=', BestM1, BestM2, BestM3, ' DoFIdx=', DoFIdx(1:12)
-      DO j = 1, nLocDofs
+      ! The system is solved for TOTAL displacement u and K_c*u goes into the
+      ! matrix, so the RHS must carry only the gap at zero displacement:
+      !   g(u) = g_ref + n . sum(N_k u_k)   ->   K_c u = -k_n * g_ref * N n
+      dotU = 0.0_dp
+      DO k = 1, 4
+        DO a = 1, 3
+          dotU = dotU + N_vec(k) * SlN(a,i) * DispVals( DoFIdx( 3*(k-1) + a ) )
+        END DO
+      END DO
+      g_ref = SlGn(i) - dotU
+
+      DO k = 1, 4
+        DO a = 1, 3
+          f_c( 3*(k-1) + a ) = -k_n * g_ref * N_vec(k) * SlN(a,i)
+        END DO
+      END DO
+
+      DO j = 1, 4
+        DO k = 1, 4
+          DO a = 1, 3
+            DO b = 1, 3
+              K_c( 3*(j-1) + a, 3*(k-1) + b ) = k_n * N_vec(j) * N_vec(k) * SlN(a,i) * SlN(b,i)
+            END DO
+          END DO
+        END DO
+      END DO
+
+      DO j = 1, 12
         IF ( DoFIdx(j) < 1 .OR. DoFIdx(j) > StiffMatrix % NumberOfRows ) CYCLE
         ForceVector( DoFIdx(j) ) = ForceVector( DoFIdx(j) ) + f_c(j)
-        DO k = 1, nLocDofs
+        DO k = 1, 12
           IF ( DoFIdx(k) < 1 .OR. DoFIdx(k) > StiffMatrix % NumberOfRows ) CYCLE
           CALL AddToMatrixElement( StiffMatrix, DoFIdx(j), DoFIdx(k), K_c(j, k) )
         END DO
       END DO
+    END DO
 
-    END IF   ! <--- closes IF ( BestM1 > 0 ... ) THEN
-  END DO     ! <--- closes DO i = 1, nSlave
+    WRITE( Message, '(A,I0,A,I0,A,I0,A,I0,A,I0,A,ES11.3)' ) 'Pair ', ipair, ': ', ActiveCount, &
+        ' of ', nSlave, ' slave nodes in contact (', nProj, ' project onto master, ', nForced, &
+        ' forced by Minimum Active Set); min signed gap = ', MinGapAny
+    CALL Info( 'NTSContactSolver3D', Message, Level=3 )
 
-  IF ( ALLOCATED( SlaveNodes ) ) DEALLOCATE( SlaveNodes )
-  IF ( ALLOCATED( MasterSegs ) ) DEALLOCATE( MasterSegs )
+    DEALLOCATE( SlaveNodes, MasterTris, MasterSgn, NodeTrib )
+    DEALLOCATE( SlM1, SlM2, SlM3, SlGn, SlW, SlN, SlAct )
 
-  END DO     ! <--- closes DO ipair = 1, NoPairs
+  END DO   ! ipair
 
   ! Convert List matrix back to CRS ONCE after all contact pairs are assembled
-IF ( StiffMatrix % Format == MATRIX_LIST ) THEN
+  IF ( StiffMatrix % Format == MATRIX_LIST ) THEN
     CALL List_ToCRSMatrix( StiffMatrix )
   END IF
 
@@ -7990,4 +8042,5 @@ IF ( StiffMatrix % Format == MATRIX_LIST ) THEN
     CALL CRS_SortMatrix( StiffMatrix )
   END IF
 
-END SUBROUTINE NTSContactSolver
+END SUBROUTINE NTSContactSolver3D
+
