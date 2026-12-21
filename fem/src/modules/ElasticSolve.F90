@@ -1812,14 +1812,24 @@ SUBROUTINE ElasticSolver( Model, Solver, dt, TransientSimulation )
      CALL SetImplicitFriction(Model, Solver,'Implicit Friction Coefficient',&
          'Friction Direction')
      if (dim .eq. 2) then
-     print *, "call 2D"
+!     print *, "call 2D"
 !     CALL NTSContactSolver( Model, Solver, dt, TransientSimulation )
-     end if
+      PROCEDURE(SubInterface), POINTER :: ContactProc
+      ContactProc => GetProcedure( 'NTSContactSolver', 'NTSContactSolver' )
+      IF ( ASSOCIATED(ContactProc) ) THEN
+      CALL ContactProc( Model, Solver, dt, TransientSimulation )
+      END IF
+      end if
      if (dim .eq. 3) then
-     Print *, "call 3D"
-!     CALL NTSContactSolver3D( Model, Solver, dt, TransientSimulation )
+!    Print *, "call 3D"
+!     CALL NTSContactSolver3D( Model, Solver, dt, TransientSimulation )  
+     PROCEDURE(SubInterface), POINTER :: ContactProc
+     ContactProc => GetProcedure( 'NTSContactSolver3D', 'NTSContactSolver3D' )
+     IF ( ASSOCIATED(ContactProc) ) THEN
+     CALL ContactProc( Model, Solver, dt, TransientSimulation )
+     END IF 
      End if
-     Print *, "Dim: ",dim
+!     Print *, "Dim: ",dim
      CALL DefaultFinishAssembly()
 
      ! One load case imposed as a prescribed displacement of the lumping boundary --
