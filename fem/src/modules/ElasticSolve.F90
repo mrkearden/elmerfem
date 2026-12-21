@@ -1811,7 +1811,13 @@ SUBROUTINE ElasticSolver( Model, Solver, dt, TransientSimulation )
      ! traction is the normal traction multiplied by a coefficient.
      CALL SetImplicitFriction(Model, Solver,'Implicit Friction Coefficient',&
          'Friction Direction')
-
+     if (dim .eq. 2) then
+     CALL NTSContactSolver( Model, Solver, dt, TransientSimulation )
+     end if
+     if (dim .eq. 3) then
+     CALL NTSContactSolver3D( Model, Solver, dt, TransientSimulation )
+     End if
+     Print * "Dim: ",dim
      CALL DefaultFinishAssembly()
 
      ! One load case imposed as a prescribed displacement of the lumping boundary --
