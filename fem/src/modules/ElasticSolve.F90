@@ -1812,10 +1812,10 @@ SUBROUTINE ElasticSolver( Model, Solver, dt, TransientSimulation )
      CALL SetImplicitFriction(Model, Solver,'Implicit Friction Coefficient',&
          'Friction Direction')
      if (dim .eq. 2) then
-     CALL NTSContactSolver( Model, Solver, dt, TransientSimulation )
+!     CALL NTSContactSolver( Model, Solver, dt, TransientSimulation )
      end if
      if (dim .eq. 3) then
-     CALL NTSContactSolver3D( Model, Solver, dt, TransientSimulation )
+!     CALL NTSContactSolver3D( Model, Solver, dt, TransientSimulation )
      End if
      Print * "Dim: ",dim
      CALL DefaultFinishAssembly()
