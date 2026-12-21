@@ -7458,23 +7458,7 @@ END SUBROUTINE ElasticUmatStressAtIP
      CALL ElasticityInsideResidual( Model, Element, Mesh, Quant, Perm, Fnorm, Indicator, &
          LargeDeflection )
    END SUBROUTINE ElasticSolver_Inside_Residual
-!------------------------------------------------------------------------------
-!------------------------------------------------------------------------------
-! NodeToSegmentContact3D.F90
-!
-! Custom Elmer FEM 2D Node-to-Segment (NTS) Penalty Contact Solver.
-!
-! Features:
-!   - Unitless linear pressure-overclosure penalty law: p = -k_n * g_n (g_n < 0)
-!   - Operates on deformed coordinates (x + u_x, y + u_y)
-!   - Supports multiple independent contact pairs in one case.sif
-!   - Assembles equal-and-opposite penalty forces and consistent normal
-!     tangent stiffness into ElasticSolver's global matrix & RHS for BOTH bodies
-!   - No dummy elements required; compatible with MUMPS and UMAT materials
-!
-! Compile with:
-!   elmerf90 -o NodeToSegmentContact.so NodeToSegmentContact.F90
-!------------------------------------------------------------------------------
+!------------------------------------------------------
 SUBROUTINE NTSContactSolver3D( Model, Solver, dt, TransientSimulation )
   !----------------------------------------------------------------------------
   ! 3D node-to-surface penalty contact for Elmer's ElasticSolver.
@@ -7542,6 +7526,23 @@ SUBROUTINE NTSContactSolver3D( Model, Solver, dt, TransientSimulation )
   REAL(KIND=dp) :: BestW(3), BestN(3)
   REAL(KIND=dp) :: Area, Fn, dotU, g_ref, sgn
   REAL(KIND=dp) :: N_vec(4), f_c(12), K_c(12,12)
+  ! --- Coulomb friction (penalty / stick-slip with an anchor point on the master)
+  REAL(KIND=dp) :: Mu, k_t, CurTime
+  REAL(KIND=dp), SAVE :: LastTime = -1.0e30_dp
+  INTEGER, ALLOCATABLE, SAVE :: CAncN(:,:,:), PAncN(:,:,:)
+  REAL(KIND=dp), ALLOCATABLE, SAVE :: CAncW(:,:,:), PAncW(:,:,:)
+  LOGICAL, ALLOCATABLE, SAVE :: CAncOK(:,:), PAncOK(:,:)
+  TYPE(Variable_t), POINTER :: FricVar
+  REAL(KIND=dp), POINTER :: FricVals(:)
+  INTEGER :: fa(3), fB(3), FNode(4), FDof(12), nStick, nSlip
+  REAL(KIND=dp) :: fwa(3), fwB(3), Pc(3), Xa(3), dvc(3), Xr(3), gtv(3), gtr(3), gtn, Flim
+  REAL(KIND=dp) :: fxa(3), fxp(3), Nf(4), Floc(12), Kloc(12,12), Tm(3,3), that(3), fnrm(3)
+  LOGICAL :: fFound
+  ! Snapshot of matrix structure / companion arrays (see "Structure change" below)
+  INTEGER, ALLOCATABLE :: OldRows(:), OldCols(:)
+  REAL(KIND=dp), ALLOCATABLE :: OldMass(:), OldDamp(:), OldBulk(:)
+  LOGICAL :: HaveOld, HasMass, HasDamp, HasBulk
+  INTEGER :: nRowsM, nOldNz, nNewNz
 
   INTEGER, ALLOCATABLE :: SlaveNodes(:), MasterTris(:,:)
   LOGICAL, ALLOCATABLE :: VisitedNode(:)
@@ -7578,6 +7579,47 @@ SUBROUTINE NTSContactSolver3D( Model, Solver, dt, TransientSimulation )
     CALL Fatal( 'NTSContactSolver3D', 'Target Solver Matrix or RHS is not allocated.' )
   END IF
 
+  !----------------------------------------------------------------------------
+  ! Structure change.  Adding slave-master couplings adds NEW nonzeros, so Elmer
+  ! converts the CRS matrix to list format and back.  Arrays stored in the same
+  ! layout as Values (MassValues, DampValues, BulkValues) are not resized by
+  ! that.  In a transient run, or with "Calculate Loads", they are then shorter
+  ! than the new matrix and Elmer reads past their end (segfault).  So we
+  ! snapshot the structure and these arrays now, and rebuild them in the new
+  ! layout at the end of the call.
+  !----------------------------------------------------------------------------
+  HaveOld = .FALSE.;  HasMass = .FALSE.;  HasDamp = .FALSE.;  HasBulk = .FALSE.
+  nRowsM = 0;  nOldNz = 0;  nNewNz = 0
+  IF ( StiffMatrix % Format == MATRIX_CRS ) THEN
+    nRowsM = StiffMatrix % NumberOfRows
+    nOldNz = StiffMatrix % Rows( nRowsM + 1 ) - 1
+    ALLOCATE( OldRows(nRowsM + 1), OldCols(nOldNz) )
+    OldRows = StiffMatrix % Rows( 1:nRowsM + 1 )
+    OldCols = StiffMatrix % Cols( 1:nOldNz )
+    IF ( ASSOCIATED( StiffMatrix % MassValues ) ) THEN
+      IF ( SIZE( StiffMatrix % MassValues ) >= nOldNz ) THEN
+        HasMass = .TRUE.
+        ALLOCATE( OldMass(nOldNz) )
+        OldMass = StiffMatrix % MassValues( 1:nOldNz )
+      END IF
+    END IF
+    IF ( ASSOCIATED( StiffMatrix % DampValues ) ) THEN
+      IF ( SIZE( StiffMatrix % DampValues ) >= nOldNz ) THEN
+        HasDamp = .TRUE.
+        ALLOCATE( OldDamp(nOldNz) )
+        OldDamp = StiffMatrix % DampValues( 1:nOldNz )
+      END IF
+    END IF
+    IF ( ASSOCIATED( StiffMatrix % BulkValues ) ) THEN
+      IF ( SIZE( StiffMatrix % BulkValues ) >= nOldNz ) THEN
+        HasBulk = .TRUE.
+        ALLOCATE( OldBulk(nOldNz) )
+        OldBulk = StiffMatrix % BulkValues( 1:nOldNz )
+      END IF
+    END IF
+    HaveOld = .TRUE.
+  END IF
+
   Params => GetSolverParams()
   nAll  = Mesh % NumberOfNodes
   nBulk = Mesh % NumberOfBulkElements
@@ -7590,18 +7632,20 @@ SUBROUTINE NTSContactSolver3D( Model, Solver, dt, TransientSimulation )
   !----------------------------------------------------------------------------
   GapVar => VariableGet( Mesh % Variables, 'Displacement Contact Gap' )
   IF ( .NOT. ASSOCIATED( GapVar ) ) THEN
-    ALLOCATE( OutPerm(nAll), GapVals(nAll), LoadVals(nAll), ForceVals(nAll) )
+    ALLOCATE( OutPerm(nAll), GapVals(nAll), LoadVals(nAll), ForceVals(nAll), FricVals(nAll) )
     DO i = 1, nAll
       OutPerm(i) = i
     END DO
-    GapVals = 0.0_dp;  LoadVals = 0.0_dp;  ForceVals = 0.0_dp
+    GapVals = 0.0_dp;  LoadVals = 0.0_dp;  ForceVals = 0.0_dp;  FricVals = 0.0_dp
     CALL VariableAdd( Mesh % Variables, Mesh, Solver, 'Displacement Contact Gap',   1, GapVals,   OutPerm )
     CALL VariableAdd( Mesh % Variables, Mesh, Solver, 'Displacement Contact Load',  1, LoadVals,  OutPerm )
     CALL VariableAdd( Mesh % Variables, Mesh, Solver, 'Displacement Contact Force', 1, ForceVals, OutPerm )
+    CALL VariableAdd( Mesh % Variables, Mesh, Solver, 'Displacement Contact Friction', 1, FricVals, OutPerm )
     GapVar => VariableGet( Mesh % Variables, 'Displacement Contact Gap' )
   END IF
   LoadVar  => VariableGet( Mesh % Variables, 'Displacement Contact Load' )
   ForceVar => VariableGet( Mesh % Variables, 'Displacement Contact Force' )
+  FricVar  => VariableGet( Mesh % Variables, 'Displacement Contact Friction' )
   IF ( .NOT. ASSOCIATED( GapVar ) .OR. .NOT. ASSOCIATED( LoadVar ) .OR. &
        .NOT. ASSOCIATED( ForceVar ) ) THEN
     CALL Fatal( 'NTSContactSolver3D', 'Could not create contact output variables.' )
@@ -7609,6 +7653,33 @@ SUBROUTINE NTSContactSolver3D( Model, Solver, dt, TransientSimulation )
   GapVar % Values   = 0.0_dp
   LoadVar % Values  = 0.0_dp
   ForceVar % Values = 0.0_dp
+  IF ( ASSOCIATED( FricVar ) ) FricVar % Values = 0.0_dp
+
+  !----------------------------------------------------------------------------
+  ! Friction history.  Each slave node keeps an "anchor": a material point on the
+  ! master (master nodes + barycentric weights).  The tangential spring connects
+  ! the slave node to its anchor; if the spring force exceeds mu*Fn the node
+  ! slides and the anchor is dragged along behind it.  Committed anchors (CAnc)
+  ! are those at the end of the previous time step; pending ones (PAnc) are
+  ! updated every call and become committed when the time advances.  Friction
+  ! therefore needs a transient or scanning run with several steps.
+  !----------------------------------------------------------------------------
+  CurTime = GetTime()
+  IF ( ALLOCATED( CAncOK ) ) THEN
+    IF ( SIZE( CAncOK, 1 ) /= nAll .OR. SIZE( CAncOK, 2 ) /= NoPairs ) THEN
+      DEALLOCATE( CAncN, CAncW, CAncOK, PAncN, PAncW, PAncOK )
+    END IF
+  END IF
+  IF ( .NOT. ALLOCATED( CAncOK ) ) THEN
+    ALLOCATE( CAncN(3,nAll,NoPairs), CAncW(3,nAll,NoPairs), CAncOK(nAll,NoPairs), &
+              PAncN(3,nAll,NoPairs), PAncW(3,nAll,NoPairs), PAncOK(nAll,NoPairs) )
+    CAncN = 0;  CAncW = 0.0_dp;  CAncOK = .FALSE.
+    PAncN = 0;  PAncW = 0.0_dp;  PAncOK = .FALSE.
+    LastTime = CurTime
+  ELSE IF ( ABS( CurTime - LastTime ) > 0.0_dp ) THEN
+    CAncN = PAncN;  CAncW = PAncW;  CAncOK = PAncOK       ! commit previous step
+    LastTime = CurTime
+  END IF
 
   !----------------------------------------------------------------------------
   ! 2. Loop over contact pairs
@@ -7650,6 +7721,17 @@ SUBROUTINE NTSContactSolver3D( Model, Solver, dt, TransientSimulation )
     FlipNormal = GetLogical( Params, TRIM(StrKey), Found )
     IF ( .NOT. Found ) FlipNormal = GetLogical( Params, 'Flip Master Normal', Found )
     IF ( .NOT. Found ) FlipNormal = .FALSE.
+
+    ! Coulomb friction (0 = frictionless).  k_t is the tangential penalty
+    ! stiffness; it defaults to the normal penalty stiffness.
+    WRITE( StrKey, '(A,I0)' ) 'Friction Coefficient ', ipair
+    Mu = GetConstReal( Params, TRIM(StrKey), Found )
+    IF ( .NOT. Found ) Mu = GetConstReal( Params, 'Friction Coefficient', Found )
+    IF ( .NOT. Found ) Mu = 0.0_dp
+    WRITE( StrKey, '(A,I0)' ) 'Tangential Penalty Stiffness ', ipair
+    k_t = GetConstReal( Params, TRIM(StrKey), Found )
+    IF ( .NOT. Found ) k_t = GetConstReal( Params, 'Tangential Penalty Stiffness', Found )
+    IF ( .NOT. Found ) k_t = k_n
 
     !--------------------------------------------------------------------------
     ! 3. Read slave nodes and master triangles from mesh.boundary.
@@ -8022,6 +8104,135 @@ SUBROUTINE NTSContactSolver3D( Model, Solver, dt, TransientSimulation )
       END DO
     END DO
 
+    !--------------------------------------------------------------------------
+    ! 4e. Coulomb friction: stick = tangential spring to the anchor point,
+    !     slip = constant force mu*Fn opposing the slip, anchor dragged behind.
+    !--------------------------------------------------------------------------
+    IF ( Mu > 0.0_dp ) THEN
+      nStick = 0
+      nSlip  = 0
+      DO i = 1, nSlave
+        nS = SlaveNodes(i)
+        IF ( .NOT. SlAct(i) ) THEN
+          PAncOK(nS, ipair) = .FALSE.
+          CYCLE
+        END IF
+
+        Fn = -k_n * SlGn(i)
+
+        ! Default pending anchor: the current contact point (zero elastic slip)
+        PAncN(1,nS,ipair) = SlM1(i)
+        PAncN(2,nS,ipair) = SlM2(i)
+        PAncN(3,nS,ipair) = SlM3(i)
+        PAncW(:,nS,ipair) = SlW(:,i)
+        PAncOK(nS,ipair)  = .TRUE.
+        IF ( Fn <= 0.0_dp ) CYCLE            ! no normal force, no friction
+        Flim = Mu * Fn
+        fnrm = SlN(:,i)
+
+        ! Anchor used this step: committed one if it exists, else current contact
+        fa(1) = SlM1(i);  fa(2) = SlM2(i);  fa(3) = SlM3(i)
+        fwa = SlW(:,i)
+        IF ( CAncOK(nS,ipair) ) THEN
+          IF ( ALL( CAncN(:,nS,ipair) > 0 ) ) THEN
+            IF ( ALL( DispPerm( CAncN(:,nS,ipair) ) > 0 ) ) THEN
+              fa  = CAncN(:,nS,ipair)
+              fwa = CAncW(:,nS,ipair)
+            END IF
+          END IF
+        END IF
+
+        ! Current slave/anchor positions and the zero-displacement slave-anchor vector
+        Pc(1) = Mesh % Nodes % x(nS) + DispVals( DOFs * (DispPerm(nS) - 1) + 1 )
+        Pc(2) = Mesh % Nodes % y(nS) + DispVals( DOFs * (DispPerm(nS) - 1) + 2 )
+        Pc(3) = Mesh % Nodes % z(nS) + DispVals( DOFs * (DispPerm(nS) - 1) + 3 )
+        Xr(1) = Mesh % Nodes % x(nS)
+        Xr(2) = Mesh % Nodes % y(nS)
+        Xr(3) = Mesh % Nodes % z(nS)
+        Xa = 0.0_dp
+        DO k = 1, 3
+          pk = fa(k)
+          Xa(1) = Xa(1) + fwa(k) * ( Mesh % Nodes % x(pk) + DispVals( DOFs * (DispPerm(pk) - 1) + 1 ) )
+          Xa(2) = Xa(2) + fwa(k) * ( Mesh % Nodes % y(pk) + DispVals( DOFs * (DispPerm(pk) - 1) + 2 ) )
+          Xa(3) = Xa(3) + fwa(k) * ( Mesh % Nodes % z(pk) + DispVals( DOFs * (DispPerm(pk) - 1) + 3 ) )
+          Xr(1) = Xr(1) - fwa(k) * Mesh % Nodes % x(pk)
+          Xr(2) = Xr(2) - fwa(k) * Mesh % Nodes % y(pk)
+          Xr(3) = Xr(3) - fwa(k) * Mesh % Nodes % z(pk)
+        END DO
+        dvc = Pc - Xa
+
+        ! Tangential projector T = I - n n^T, elastic slip vector (current / reference)
+        DO a = 1, 3
+          DO b = 1, 3
+            Tm(a,b) = -fnrm(a) * fnrm(b)
+          END DO
+          Tm(a,a) = Tm(a,a) + 1.0_dp
+        END DO
+        gtv = MATMUL( Tm, dvc )
+        gtr = MATMUL( Tm, Xr )
+        gtn = SQRT( SUM( gtv * gtv ) )
+
+        IF ( k_t * gtn <= Flim ) THEN
+          !--- STICK: K_f = k_t N N^T (x) T ; RHS carries the zero-displacement part
+          nStick = nStick + 1
+          Nf(1) = 1.0_dp
+          Nf(2) = -fwa(1);  Nf(3) = -fwa(2);  Nf(4) = -fwa(3)
+          FNode(1) = nS;  FNode(2) = fa(1);  FNode(3) = fa(2);  FNode(4) = fa(3)
+          DO k = 1, 4
+            DO a = 1, 3
+              FDof( 3*(k-1) + a ) = DOFs * ( DispPerm(FNode(k)) - 1 ) + a
+              Floc( 3*(k-1) + a ) = -k_t * Nf(k) * gtr(a)
+            END DO
+          END DO
+          DO j = 1, 4
+            DO k = 1, 4
+              DO a = 1, 3
+                DO b = 1, 3
+                  Kloc( 3*(j-1) + a, 3*(k-1) + b ) = k_t * Nf(j) * Nf(k) * Tm(a,b)
+                END DO
+              END DO
+            END DO
+          END DO
+          CALL AddLocal( 12, FDof, Kloc, Floc, .TRUE. )
+
+          PAncN(:,nS,ipair) = fa
+          PAncW(:,nS,ipair) = fwa
+          Flim = k_t * gtn                 ! friction force carried (for output)
+        ELSE
+          !--- SLIP: constant force mu*Fn opposing the slip (no stiffness)
+          nSlip = nSlip + 1
+          that = gtv / gtn
+          Nf(1) = 1.0_dp
+          Nf(2) = -SlW(1,i);  Nf(3) = -SlW(2,i);  Nf(4) = -SlW(3,i)
+          FNode(1) = nS;  FNode(2) = SlM1(i);  FNode(3) = SlM2(i);  FNode(4) = SlM3(i)
+          DO k = 1, 4
+            DO a = 1, 3
+              FDof( 3*(k-1) + a ) = DOFs * ( DispPerm(FNode(k)) - 1 ) + a
+              Floc( 3*(k-1) + a ) = -Flim * Nf(k) * that(a)
+            END DO
+          END DO
+          CALL AddLocal( 12, FDof, Kloc, Floc, .FALSE. )
+
+          ! Drag the anchor behind the slave: elastic slip = mu*Fn/k_t
+          fxp = Pc - SlGn(i) * fnrm
+          fxa = fxp - ( Flim / k_t ) * that
+          CALL ProjectPoint3D( fxa, fB, fwB, fFound )
+          IF ( fFound ) THEN
+            PAncN(:,nS,ipair) = fB
+            PAncW(:,nS,ipair) = fwB
+          END IF
+        END IF
+
+        IF ( ASSOCIATED( FricVar ) .AND. NodeTrib(nS) > 1.0e-30_dp ) THEN
+          FricVar % Values( nS ) = Flim / NodeTrib(nS)       ! friction traction
+        END IF
+      END DO
+
+      WRITE( Message, '(A,I0,A,I0,A,I0,A)' ) 'Pair ', ipair, ' friction: ', nStick, &
+          ' nodes sticking, ', nSlip, ' sliding.'
+      CALL Info( 'NTSContactSolver3D', Message, Level=3 )
+    END IF
+
     WRITE( Message, '(A,I0,A,I0,A,I0,A,I0,A,I0,A,ES11.3)' ) 'Pair ', ipair, ': ', ActiveCount, &
         ' of ', nSlave, ' slave nodes in contact (', nProj, ' project onto master, ', nForced, &
         ' forced by Minimum Active Set); min signed gap = ', MinGapAny
@@ -8041,6 +8252,121 @@ SUBROUTINE NTSContactSolver3D( Model, Solver, dt, TransientSimulation )
     StiffMatrix % Ordered = .FALSE.
     CALL CRS_SortMatrix( StiffMatrix )
   END IF
+
+  ! Rebuild the companion arrays in the new (possibly larger) matrix layout
+  IF ( HaveOld .AND. StiffMatrix % Format == MATRIX_CRS ) THEN
+    nNewNz = StiffMatrix % Rows( nRowsM + 1 ) - 1
+    IF ( nNewNz /= nOldNz ) THEN
+      WRITE( Message, '(A,I0,A,I0,A)' ) 'Matrix structure grew from ', nOldNz, &
+          ' to ', nNewNz, ' entries; remapping mass/damping/bulk arrays.'
+      CALL Info( 'NTSContactSolver3D', Message, Level=4 )
+      IF ( HasMass ) CALL RemapArray( OldMass, StiffMatrix % MassValues )
+      IF ( HasDamp ) CALL RemapArray( OldDamp, StiffMatrix % DampValues )
+      IF ( HasBulk ) CALL RemapArray( OldBulk, StiffMatrix % BulkValues )
+    END IF
+  END IF
+
+CONTAINS
+
+  SUBROUTINE RemapArray( Old, NewPtr )
+    REAL(KIND=dp) :: Old(:)
+    REAL(KIND=dp), POINTER :: NewPtr(:)
+    REAL(KIND=dp), POINTER :: Tmp(:)
+    INTEGER :: r, q, pp, c
+
+    ALLOCATE( Tmp(nNewNz) )
+    Tmp = 0.0_dp
+    DO r = 1, nRowsM
+      DO q = OldRows(r), OldRows(r+1) - 1
+        c = OldCols(q)
+        DO pp = StiffMatrix % Rows(r), StiffMatrix % Rows(r+1) - 1
+          IF ( StiffMatrix % Cols(pp) == c ) THEN
+            Tmp(pp) = Old(q)
+            EXIT
+          END IF
+        END DO
+      END DO
+    END DO
+    IF ( ASSOCIATED( NewPtr ) ) DEALLOCATE( NewPtr )
+    NewPtr => Tmp
+  END SUBROUTINE RemapArray
+
+  ! Add a local force vector (and optionally stiffness) to the global system
+  SUBROUTINE AddLocal( nloc, Dof, Kl, fl, UseK )
+    INTEGER :: nloc
+    INTEGER :: Dof(nloc)
+    REAL(KIND=dp) :: Kl(nloc, nloc), fl(nloc)
+    LOGICAL :: UseK
+    INTEGER :: jj, kk
+
+    DO jj = 1, nloc
+      IF ( Dof(jj) < 1 .OR. Dof(jj) > StiffMatrix % NumberOfRows ) CYCLE
+      ForceVector( Dof(jj) ) = ForceVector( Dof(jj) ) + fl(jj)
+      IF ( .NOT. UseK ) CYCLE
+      DO kk = 1, nloc
+        IF ( Dof(kk) < 1 .OR. Dof(kk) > StiffMatrix % NumberOfRows ) CYCLE
+        CALL AddToMatrixElement( StiffMatrix, Dof(jj), Dof(kk), Kl(jj, kk) )
+      END DO
+    END DO
+  END SUBROUTINE AddLocal
+
+  ! Nearest master triangle (current configuration) to an arbitrary point.
+  ! Same rule as the slave search: the point must project onto the triangle.
+  SUBROUTINE ProjectPoint3D( Pt, Bn, Bw, Ok )
+    REAL(KIND=dp), INTENT(IN) :: Pt(3)
+    INTEGER, INTENT(OUT) :: Bn(3)
+    REAL(KIND=dp), INTENT(OUT) :: Bw(3)
+    LOGICAL, INTENT(OUT) :: Ok
+    INTEGER :: jj, kk, pj
+    REAL(KIND=dp) :: V(3,3), ee1(3), ee2(3), nrm(3), aa(3), qq(3), cp(3)
+    REAL(KIND=dp) :: nl, gg, a00, a01, a11, a20, a21, den, bu, bv, bw2, bs, dd, bd
+
+    Bn = -1;  Bw = 0.0_dp;  Ok = .FALSE.
+    bd = 1.0e30_dp
+    DO jj = 1, nMasterTris
+      IF ( DispPerm( MasterTris(1,jj) ) <= 0 .OR. DispPerm( MasterTris(2,jj) ) <= 0 .OR. &
+           DispPerm( MasterTris(3,jj) ) <= 0 ) CYCLE
+      DO kk = 1, 3
+        pj = MasterTris(kk, jj)
+        V(1,kk) = Mesh % Nodes % x(pj) + DispVals( DOFs * (DispPerm(pj) - 1) + 1 )
+        V(2,kk) = Mesh % Nodes % y(pj) + DispVals( DOFs * (DispPerm(pj) - 1) + 2 )
+        V(3,kk) = Mesh % Nodes % z(pj) + DispVals( DOFs * (DispPerm(pj) - 1) + 3 )
+      END DO
+      ee1 = V(:,2) - V(:,1)
+      ee2 = V(:,3) - V(:,1)
+      nrm(1) = ee1(2)*ee2(3) - ee1(3)*ee2(2)
+      nrm(2) = ee1(3)*ee2(1) - ee1(1)*ee2(3)
+      nrm(3) = ee1(1)*ee2(2) - ee1(2)*ee2(1)
+      nl = SQRT( SUM( nrm*nrm ) )
+      IF ( nl <= 1.0e-24_dp ) CYCLE
+      nrm = nrm / nl
+      aa = Pt - V(:,1)
+      gg = DOT_PRODUCT( aa, nrm )
+      qq = aa - gg * nrm
+      a00 = DOT_PRODUCT( ee1, ee1 )
+      a01 = DOT_PRODUCT( ee1, ee2 )
+      a11 = DOT_PRODUCT( ee2, ee2 )
+      a20 = DOT_PRODUCT( qq, ee1 )
+      a21 = DOT_PRODUCT( qq, ee2 )
+      den = a00 * a11 - a01 * a01
+      IF ( ABS( den ) <= 1.0e-30_dp ) CYCLE
+      bv  = ( a11 * a20 - a01 * a21 ) / den
+      bw2 = ( a00 * a21 - a01 * a20 ) / den
+      bu  = 1.0_dp - bv - bw2
+      IF ( bu < -XiTol .OR. bv < -XiTol .OR. bw2 < -XiTol ) CYCLE
+      bu = MAX( 0.0_dp, bu );  bv = MAX( 0.0_dp, bv );  bw2 = MAX( 0.0_dp, bw2 )
+      bs = bu + bv + bw2
+      bu = bu / bs;  bv = bv / bs;  bw2 = bw2 / bs
+      cp = bu * V(:,1) + bv * V(:,2) + bw2 * V(:,3)
+      dd = SQRT( SUM( ( Pt - cp )**2 ) )
+      IF ( dd < bd ) THEN
+        bd = dd
+        Bn(1) = MasterTris(1,jj);  Bn(2) = MasterTris(2,jj);  Bn(3) = MasterTris(3,jj)
+        Bw(1) = bu;  Bw(2) = bv;  Bw(3) = bw2
+      END IF
+    END DO
+    Ok = ( Bn(1) > 0 )
+  END SUBROUTINE ProjectPoint3D
 
 END SUBROUTINE NTSContactSolver3D
 
