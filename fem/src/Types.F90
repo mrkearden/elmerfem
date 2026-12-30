@@ -768,6 +768,15 @@ MODULE Types
      LOGICAL :: Found
      INTEGER :: Indexes(100)
      INTEGER :: n = 0
+     INTEGER :: ipN3D = 0
+     ! The fields Variable, Values, Perm, dofs, tstep and Found are set when the handle is
+     ! initialized and are only read after that. The fields Element, ActiveElement, Indexes, n,
+     ! ipValues, ipValues3D, ipN and ipN3D are the scratch space of one thread. The first thread
+     ! uses the handle itself and the thread number n > 1 uses the copy n-1 in the table Work.
+     ! See ValueHandle_t, which works the same way.
+     INTEGER :: nWork = 0
+     LOGICAL :: OwnerOnly = .FALSE.
+     TYPE(VariableHandle_t), POINTER :: Work(:) => NULL()
    END TYPE VariableHandle_t
 
 
@@ -1103,6 +1112,8 @@ MODULE Types
 
      INTEGER, POINTER :: PeriodicPerm(:) => NULL()
      LOGICAL, POINTER :: PeriodicFlip(:) => NULL()
+     ! Conforming dofs mapped to themselves with a change of sign, i.e. they must be zero
+     LOGICAL, POINTER :: PeriodicZero(:) => NULL()
 
      INTEGER, POINTER :: InvPerm(:) => NULL()
 
@@ -1139,8 +1150,14 @@ MODULE Types
      INTEGER, POINTER :: colours(:) => Null()
    END TYPE Graphcolour_t
 
+   TYPE CyclicProjector_t
+     TYPE(Matrix_t), POINTER :: Projector => NULL()
+   END TYPE CyclicProjector_t
+
    TYPE MortarBC_t
      TYPE(Matrix_t), POINTER :: Projector => NULL()
+     ! Projectors of this BC over one period, see "Store Cyclic Projector"
+     TYPE(CyclicProjector_t), POINTER :: CyclicProjectors(:) => NULL()
      INTEGER, POINTER :: Perm(:) => NULL()
      REAL(KIND=dp), POINTER :: Rhs(:) => NULL()
      REAL(KIND=dp), POINTER :: Diag(:) => NULL()
@@ -1215,6 +1232,9 @@ MODULE Types
       INTEGER, POINTER :: ActiveElements(:) => NULL()
       INTEGER, POINTER :: InvActiveElements(:) => NULL()
       INTEGER :: NumberOfActiveElements=0
+      ! Was this partition left out when the solver was last called, being without active
+      ! elements? If so, its norm etc. are not up to date.
+      LOGICAL :: PassivePartition = .FALSE.
       INTEGER, ALLOCATABLE ::  Def_Dofs(:,:,:)
 
       TYPE(BlockMatrix_t), POINTER :: BlockMatrix => NULL()

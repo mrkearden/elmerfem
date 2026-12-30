@@ -79,9 +79,9 @@ MODULE MainUtils
 
   USE SplitFEMUtils, ONLY: CreateSplitFEMMatrix, CreateSplitFEMAddMesh, &
       CreateSplitFEMPerm, CreateSplitFEMVariable, SplitFEMRevert, &
-      SplitFEMLevelsetUpdate, SplitFEMOutput
+      SplitFEMLevelsetUpdate, SplitFEMOutput, SplitFEMParallelBegin, SplitFEMParallelEnd
   
-  USE DefUtils, ONLY : GetString, GetCReal, GetElementNOFNodes, GetLogical, &
+  USE DefUtils, ONLY : GetString, GetCReal, GetElementNOFNodes, GetLogical, DefaultUpdateEquations, &
       DefaultDirichletBCs, GetMesh, GetInteger, GetMatrix, GetElementNOFNodes, &
       GetBodyForce, GetBC, Default2ndOrderTime, DefaultFinishBulkAssembly, &
       DefaultUpdateMass, DefaultFinishBoundaryAssembly, DefaultInitialize, &
@@ -463,6 +463,7 @@ CONTAINS
 !------------------------------------------------------------------------------
    SUBROUTINE SwapMesh(Model,Mesh,Name,ExtMesh)
 !------------------------------------------------------------------------------
+     USE MeshInterpolationInterface, ONLY : InterpolateMeshToMesh
      TYPE(Model_t) :: Model
      TYPE(Mesh_t), POINTER :: Mesh
      CHARACTER(LEN=*), OPTIONAL :: Name
@@ -473,23 +474,6 @@ CONTAINS
      LOGICAL :: Found, Transient
      TYPE(Solver_t), POINTER :: Solver
 !------------------------------------------------------------------------------
-
-  INTERFACE
-    SUBROUTINE InterpolateMeshToMesh( OldMesh, NewMesh, OldVariables, &
-        NewVariables, UseQuadrantTree, Projector, MaskName, UnfoundNodes )
-      USE Lists
-      USE SParIterComm
-      USE Interpolation
-      USE CoordinateSystems
-      USE MeshBasics, ONLY: ReleaseMesh
-      TYPE(Mesh_t), TARGET  :: OldMesh, NewMesh
-      TYPE(Variable_t), POINTER, OPTIONAL :: OldVariables, NewVariables
-      LOGICAL, OPTIONAL :: UseQuadrantTree
-      TYPE(Projector_t), POINTER, OPTIONAL :: Projector
-      CHARACTER(LEN=*),OPTIONAL :: MaskName
-      LOGICAL, POINTER, OPTIONAL :: UnfoundNodes(:)
-    END SUBROUTINE InterpolateMeshToMesh
-  END INTERFACE
 
 
      Def_Dofs = -1;
@@ -1732,6 +1716,16 @@ CONTAINS
         END IF
 
         IF( ListGetLogical( SolverParams,'Radiation Solver',Found ) ) THEN
+          ! By default Gebhart factors are updated if the emissivities are not constant
+          IF( .NOT. ( ListCheckPresent( SolverParams,'Update Gebhart Factors') .OR. &
+              ListGetLogical( SolverParams,'Radiosity Model',Found ) .OR. &
+              ListGetLogical( SolverParams,'Spectral Model',Found ) ) ) THEN
+            IF( VaryingEmissivity() ) THEN
+              CALL Info(Caller,'Emissivity is not constant, setting "Update Gebhart Factors" to True',Level=5)
+              CALL ListAddLogical( SolverParams,'Update Gebhart Factors',.TRUE.)
+            END IF
+          END IF
+
           ! We need to precompute view factors if they are included in CRS matrix
           ! Benefit of doing it at later stage is that we may modify the geometry, for example.
           IF( .NOT. (ListGetLogical( SolverParams,'Radiosity Model',Found ) .OR. &
@@ -2218,6 +2212,67 @@ CONTAINS
     END IF
 
   END SUBROUTINE AddEquationBasics
+
+
+!------------------------------------------------------------------------------
+!> Check if the emissivity, or other radiation property, of some diffuse gray
+!> boundary is something else than a constant. It is given in the boundary
+!> condition or in some material.
+!------------------------------------------------------------------------------
+  FUNCTION VaryingEmissivity() RESULT ( Varying )
+!------------------------------------------------------------------------------
+    LOGICAL :: Varying
+!------------------------------------------------------------------------------
+    TYPE(ValueList_t), POINTER :: List
+    CHARACTER(:), ALLOCATABLE :: str
+    LOGICAL :: Found, InMaterial
+    INTEGER :: i
+!------------------------------------------------------------------------------
+    Varying = .FALSE.
+    InMaterial = .FALSE.
+
+    DO i=1,CurrentModel % NumberOfBCs
+      List => CurrentModel % BCs(i) % Values
+      str = ListGetString( List,'Radiation',Found )
+      IF( .NOT. Found ) CYCLE
+      IF( str /= 'diffuse gray' ) CYCLE
+      IF( ListCheckPresent( List,'Emissivity') ) THEN
+        IF( ListVaries( List ) ) Varying = .TRUE.
+      ELSE
+        InMaterial = .TRUE.
+      END IF
+    END DO
+
+    IF( InMaterial ) THEN
+      DO i=1,CurrentModel % NumberOfMaterials
+        List => CurrentModel % Materials(i) % Values
+        IF( .NOT. ListCheckPresent( List,'Emissivity') ) CYCLE
+        IF( ListVaries( List ) ) Varying = .TRUE.
+      END DO
+    END IF
+
+  CONTAINS
+
+    FUNCTION ListVaries( List ) RESULT ( Varies )
+      TYPE(ValueList_t), POINTER :: List
+      LOGICAL :: Varies
+
+      Varies = KeywordVaries( List,'Emissivity')
+      IF( KeywordVaries( List,'Absorptivity') ) Varies = .TRUE.
+      IF( KeywordVaries( List,'Transmissivity') ) Varies = .TRUE.
+    END FUNCTION ListVaries
+
+    FUNCTION KeywordVaries( List, Name ) RESULT ( Varies )
+      TYPE(ValueList_t), POINTER :: List
+      CHARACTER(LEN=*) :: Name
+      LOGICAL :: Varies
+
+      Varies = ListCheckPresent( List, Name )
+      IF( Varies ) Varies = .NOT. ListCheckIsConstant( List, Name )
+    END FUNCTION KeywordVaries
+!------------------------------------------------------------------------------
+  END FUNCTION VaryingEmissivity
+!------------------------------------------------------------------------------
 
 
 
@@ -3318,30 +3373,16 @@ CONTAINS
       ! they have already been saved.
       CALL Info('SolverActive','Interpolating SplitFEM data!',Level=10)
 
-#if 0
-      IF(ParEnv % PEs > 1) THEN
-        OrigComm = Solver % Matrix % Comm
-        Solver % Matrix % COmm = ELMER_COMM_WORLD
-        ParEnv % ActiveComm = Solver % Matrix % Comm
-        ALLOCATE(OrigActive(ParEnv % PEs))
-        OrigActive = ParEnv % Active
-        CALL ParallelActive(.TRUE.)
-      END IF
-#endif
-      
+      ! All partitions participate even if they do not have active elements.
+      CALL SplitFEMParallelBegin(Solver % Mesh)
+
       ! Updates Level-set and creates 1D mesh that becomes "Mesh % Next"
       ! The Mesh % Next is saved normally in the VTU files etc. 
       CALL SplitFEMLevelSetUpdate(Solver,Solver % Mesh)
 
-#if 0 
-      IF(ParEnv % PEs > 1) THEN
-        Solver % Matrix % Comm = OrigComm
-        ParEnv % ActiveComm = Solver % Matrix % Comm
-        ParEnv % Active = OrigActive
-      END IF
-#endif
-      
       CALL SplitFEMOutput(Model,Solver)
+
+      CALL SplitFEMParallelEnd()
       
       ! This update and outputting is done for all fields at the same time.
       EXIT
@@ -5422,7 +5463,8 @@ CONTAINS
 
        CALL ParallelActive( MeActive )
        n = COUNT(ParEnv % Active)
-       
+       Solver % PassivePartition = ( .NOT. MeActive .AND. n > 0 )
+
        IF ( n>0 .AND. n<ParEnv % PEs ) THEN
          IF ( ASSOCIATED(Solver % Matrix) ) THEN
            IF ( Solver % Matrix % Comm /= ELMER_COMM_WORLD .AND. Solver % Matrix % Comm /= MPI_COMM_NULL ) &
@@ -5774,6 +5816,13 @@ CONTAINS
        END DO
        IF( .NOT. ASSOCIATED(pMesh,Mesh) .AND. ASSOCIATED(pMesh) ) THEN
          IF( .NOT. ListCheckPresent( Params,'Relative Mesh Level') ) THEN
+           ! The matrix and field of this solver are for the original mesh. They should be
+           ! created again for the finest mesh, but that has not been implemented.
+           IF( SplitByMultigrid( pMesh ) ) THEN
+             CALL Fatal('SolverActivate','Solver '//I2S(Solver % SolverId)//' uses the same mesh as a &
+                 &geometric multigrid solver with "MG Equal Split", which is not supported. Give the solver &
+                 &its own "Mesh", or set "Relative Mesh Level = Integer 0" to use the original coarse mesh.')
+           END IF
            CALL Info('SolverActivate','By some logic the mesh is switched here to child mesh!!!')
            CALL Info('SolverActivate','Changing Solver '//I2S(Solver % SolverId)//&
                ' mesh to be the '//TRIM(I2S(i))//'th Child mesh: '&
@@ -5798,8 +5847,10 @@ CONTAINS
                       
            IF(DoCreate ) THEN
              CALL Info('SolverActivate','First SplitFEM solver creates the splitted mesh!',Level=10)
+             CALL SplitFEMParallelBegin(Solver % Mesh)
              CALL CreateSplitFEMPerm(Model,Solver,.TRUE.)                 
              CALL CreateSplitFEMAddMesh(Solver,.FALSE.) 
+             CALL SplitFEMParallelEnd()
            ELSE
              CALL CreateSplitFEMAddMesh(Solver,.TRUE.) 
            END IF
@@ -6079,6 +6130,35 @@ CONTAINS
       END IF
 
       OutputPE = sOutputPE
+!------------------------------------------------------------------------------
+
+   CONTAINS
+
+!------------------------------------------------------------------------------
+!> Does this solver have a matrix or a field, while the finer mesh was created by the
+!> geometric multigrid of another solver? The solvers without, as for saving of
+!> results, may use the finest mesh.
+!------------------------------------------------------------------------------
+     FUNCTION SplitByMultigrid( FineMesh ) RESULT ( Split )
+!------------------------------------------------------------------------------
+       TYPE(Mesh_t), POINTER :: FineMesh
+       LOGICAL :: Split
+!------------------------------------------------------------------------------
+       INTEGER :: j
+!------------------------------------------------------------------------------
+       Split = ASSOCIATED( Solver % Matrix )
+       IF( .NOT. Split ) THEN
+         IF( ASSOCIATED( Solver % Variable ) ) Split = ASSOCIATED( Solver % Variable % Perm )
+       END IF
+       IF( .NOT. Split ) RETURN
+
+       DO j=1,Model % NumberOfSolvers
+         IF( .NOT. Model % Solvers(j) % MultiGridEqualSplit ) CYCLE
+         IF( ASSOCIATED( FineMesh, Model % Solvers(j) % Mesh ) ) RETURN
+       END DO
+       Split = .FALSE.
+!------------------------------------------------------------------------------
+     END FUNCTION SplitByMultigrid
 !------------------------------------------------------------------------------
    END SUBROUTINE SolverActivate
 !------------------------------------------------------------------------------

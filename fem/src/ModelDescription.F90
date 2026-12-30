@@ -3032,7 +3032,9 @@ CONTAINS
           Model % Meshes => LoadMesh2( Model, MeshDir, MeshName, &
               BoundariesOnly, numprocs, mype, Def_Dofs )
         END IF
-        Model % Meshes % SingleMesh = Single
+        ! Also when the caller asked for the undivided mesh in a parallel run,
+        ! as ViewFactors does.
+        Model % Meshes % SingleMesh = Single .OR. ( numprocs == 1 .AND. ParEnv % PEs > 1 )
       END IF
 
 
@@ -3102,7 +3104,8 @@ CONTAINS
 
         IF ( iLevel >= MeshLevels-MeshKeep ) THEN
           ! Prepare mesh only for those meshes that are kept.
-          CALL PrepareMesh( Model, NewMesh, ParEnv % PEs > 1 )
+          CALL PrepareMesh( Model, NewMesh, &
+              ParEnv % PEs > 1 .AND. .NOT. NewMesh % SingleMesh )
 
           NewMesh % Next => OldMesh
           NewMesh % Parent => OldMesh
@@ -3124,7 +3127,8 @@ CONTAINS
           CALL SetMeshMaxDofs(NewMesh)
           CALL ReleaseMesh(OldMesh)
           Model % Meshes => NewMesh
-          CALL PrepareMesh( Model, NewMesh, ParEnv % PEs > 1 )
+          CALL PrepareMesh( Model, NewMesh, &
+              ParEnv % PEs > 1 .AND. .NOT. NewMesh % SingleMesh )
         END IF
       END IF
 
@@ -3338,7 +3342,7 @@ CONTAINS
             ListGetLogical( Solver % Values,'Mesh Output',GotIt)
         IF(.NOT. GotIt) Solver % Mesh % OutputActive = .TRUE.
 
-        Solver % Mesh % SingleMesh = Single
+        Solver % Mesh % SingleMesh = Single .OR. ( numprocs == 1 .AND. ParEnv % PEs > 1 )
 
         Parallel = ( ParEnv % PEs > 1 ) .AND. (.NOT. Single)
 
@@ -3387,7 +3391,8 @@ CONTAINS
 
           IF ( iLevel >= MeshLevels-MeshKeep ) THEN
             ! Prepare mesh only for those meshes that are kept.
-            CALL PrepareMesh( Model, NewMesh, ParEnv % PEs > 1 )
+            CALL PrepareMesh( Model, NewMesh, &
+              ParEnv % PEs > 1 .AND. .NOT. NewMesh % SingleMesh )
 
             NewMesh % Next => OldMesh
             NewMesh % Parent => OldMesh
@@ -3806,6 +3811,11 @@ CONTAINS
       CALL ListObsoleteFatal( List,'Transmittivity','Transmissivity')
     END DO
 
+    ! The code knows only the spelling "Gebhart", the historical one is a synonym
+    CALL ListRenameWord( Model % Simulation,'gebhardt','gebhart')
+    DO i=1,Model % NumberOfSolvers
+      CALL ListRenameWord( Model % Solvers(i) % Values,'gebhardt','gebhart')
+    END DO
 
   END SUBROUTINE CompleteModelKeywords
 
@@ -4338,6 +4348,8 @@ CONTAINS
     INTEGER ::i,j,k,k2,n,nt,Node,DOFs,SavedCount,Timestep,NSDOFs,nlen, ResultIndex
     INTEGER :: nNodes, Stat, FieldSize, PermSize, FieldSize2, PermSize2
     INTEGER, SAVE :: FmtVersion, DofCount, TotalDofs
+! nvfortran -O2 miscompiles this routine, restart results go wrong
+!pgi$r opt=1
     INTEGER, ALLOCATABLE :: Perm(:)
 
     TYPE(Solver_t),   POINTER :: Solver
@@ -4494,6 +4506,8 @@ CONTAINS
     IF( iostat /= 0 ) THEN
       CALL Fatal(Caller,'Error reading header line!')
     END IF
+    ! List-directed output may lack the leading blank (e.g. LFortran), the checks below expect it
+    IF( Row(1:1) /= ' ' ) Row = ' '//Row
 
     ! We have different evolutionaly format.
     ! Basically the newest one should dominate but there may be old data...

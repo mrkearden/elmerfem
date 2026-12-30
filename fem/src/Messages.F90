@@ -309,7 +309,8 @@ CONTAINS
 
 !-----------------------------------------------------------------------
 
-     IF ( .NOT. OutputLevelMask(0) ) ERROR STOP EXIT_ERROR
+     ! A literal stop code (= EXIT_ERROR) since nvfortran rejects a named constant
+     IF ( .NOT. OutputLevelMask(0) ) ERROR STOP 1
 
      nadv = .FALSE.
      IF ( PRESENT( noAdvance ) ) nadv = noAdvance
@@ -324,7 +325,7 @@ CONTAINS
         ELSE
            WRITE( InfoOutUnit, '(A)', ADVANCE='YES' ) TRIM(String)
         END IF
-        ERROR STOP EXIT_ERROR
+        ERROR STOP 1
      END IF
      nadv1 = nadv
      CALL FLUSH(InfoOutUnit)
@@ -381,14 +382,12 @@ CONTAINS
        WRITE( Message, '(A,A,A)') TRIM(Message),': ',TRIM(ErrorMessage)
      END IF
 
-     WRITE( *, '(A)', ADVANCE='YES' ) Message
-
      !Provide a stack trace if no caller info provided
 #ifdef __GFORTRAN__
      IF(.NOT.PRESENT(Caller)) CALL BACKTRACE
 #endif
 
-     ERROR STOP EXIT_ERROR
+     CALL Fatal( 'Assert', TRIM(Message) )
 !-----------------------------------------------------------------------
    END SUBROUTINE Assert
 !-----------------------------------------------------------------------

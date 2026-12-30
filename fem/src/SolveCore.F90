@@ -3480,6 +3480,8 @@ SUBROUTINE SolveEigenSystem( StiffMatrix, NOFEigen, &
 
     Truncate = .FALSE.
     IF( Damped .AND. Direct ) THEN
+      CALL Warn('SolveEigenSystem','The sign of the eigenvalues of damped systems has changed '// &
+          'for direct solvers: damped modes now have a negative real part, as with iterative solvers')
       A => GenerateStateEquationSystem(Solver,A,n)
       ALLOCATE(EVecs(NOFEigen,n)); EVecs=0
       CALL ListAddLogical( Solver % Values,'Eigen System Damped', .FALSE. )
@@ -3534,11 +3536,15 @@ SUBROUTINE SolveEigenSystem( StiffMatrix, NOFEigen, &
        TYPE(Solver_t), TARGET:: Solver
 
        INTEGER :: i,j,k,l,n, max_gdofs
+       INTEGER, ALLOCATABLE :: Ind(:)
 
 ! Make the system matrices for the damped eigensystem
 
-!      (M 0)           lambda *  ( C K)
-!      (0 M) [y x]^T =           (-M 0) [y x]^T
+!             (M 0)           (-C -K)
+!    lambda * (0 M) [y x]^T = ( M  0) [y x]^T,   y = lambda * x
+!
+! i.e. (lambda^2 M + lambda C + K) x = 0, which is the convention also of the iterative
+! solver, ArpackDampedEigenSolve. A damped mode has a negative real part.
 
        B => AllocateMatrix()
        B % Format = MATRIX_CRS
@@ -3555,13 +3561,13 @@ SUBROUTINE SolveEigenSystem( StiffMatrix, NOFEigen, &
          DO k=A % Rows(i), A % Rows(i+1)-1
            l = l + 1
            B % Cols(l) = A % Cols(k)
-           B % Values(l) = A % DampValues(k)
+           B % Values(l) = -A % DampValues(k)
            B % MassValues(l) = A % MassValues(k)
          END DO
          DO k=A % Rows(i), A % Rows(i+1)-1
            l = l + 1
            B % Cols(l) = A % Cols(k)+n
-           B % Values(l) = A % Values(k)
+           B % Values(l) = -A % Values(k)
          END DO
          B % Rows(i+1) = l+1
        END DO
@@ -3570,7 +3576,7 @@ SUBROUTINE SolveEigenSystem( StiffMatrix, NOFEigen, &
          DO k=A % Rows(i), A % Rows(i+1)-1
            l = l + 1
            B % Cols(l) = A % Cols(k)
-           B % Values(l) = -A % MassValues(k)
+           B % Values(l) = A % MassValues(k)
          END DO
 
          DO k=A % Rows(i), A % Rows(i+1)-1
@@ -3604,6 +3610,14 @@ SUBROUTINE SolveEigenSystem( StiffMatrix, NOFEigen, &
            B % Perm(i) = A % Perm(i)
            B % Perm(i+n) = A % Perm(i)+n
          END DO
+
+         ! The shared dofs are searched by their global numbers using this order. The
+         ! global numbers are not ascending if the bandwidth has been optimized.
+         ALLOCATE(B % ParallelInfo % Gorder(2*n), Ind(2*n))
+         Ind = B % ParallelInfo % GlobalDOFs
+         B % ParallelInfo % Gorder = [(i, i=1,2*n)]
+         CALL SortI( 2*n, Ind, B % ParallelInfo % Gorder )
+
          B % Solver => Solver
          B % Parmatrix => ParInitMatrix(B, B % ParallelInfo)
        END IF
@@ -5675,10 +5689,11 @@ RECURSIVE SUBROUTINE SolveWithLinearRestriction( StiffMatrix, ForceVector, &
   INTEGER :: NumberOfRows, NumberOfValues, MultiplierDOFs, istat, NoEmptyRows
   INTEGER :: i, j, k, l, m, n, p,q, ix, Loop, colj, nIter
   TYPE(Variable_t), POINTER :: MultVar, iterV
-  REAL(KIND=dp) :: scl, rowsum, Relax, val
+  REAL(KIND=dp) :: scl, rowsum, Relax, val, RegEps, RegSum, RegDiag
   LOGICAL :: Found, ExportMultiplier, NotExplicit, Refactorize, EnforceDirichlet, &
       NonEmptyRow, ComplexSystem, ConstraintScaling, UseTranspose, EliminateConstraints, &
       SkipConstraints, ResidualMode, BackRotation, SkipLoads, CalcLoads
+  INTEGER :: NoRegRows
   INTEGER, POINTER :: UseIPerm(:), UsePerm(:)
   REAL(KIND=dp), POINTER :: UseDiag(:)
   LOGICAL  :: Parallel, UseTreeGauge, NeedMassDampValues, DoOwnScaling
@@ -5877,6 +5892,30 @@ RECURSIVE SUBROUTINE SolveWithLinearRestriction( StiffMatrix, ForceVector, &
       IF(Found) RestMatrix % Values = RestMatrix % Values * rowsum
     END IF
 
+    RegEps = ListGetConstReal(Params, 'Redundant Constraint Epsilon',Found)
+    IF(.NOT. Found ) THEN
+      ! Only direct solvers need this by default. Krylov methods can deal with a consistent
+      ! singular system, but the tiny pivot would spoil the ILU preconditioners.
+      RegEps = 0.0_dp
+      str = ListGetString(Params,'Linear System Solver',Found)
+      IF( Found ) THEN
+        IF( str == 'direct' ) RegEps = 1.0e-8_dp
+      END IF
+    END IF
+    NoRegRows = 0
+
+    ! Mean diagonal of the free dofs, only to set the size of the regularization
+    RegDiag = 0.0_dp
+    IF( RegEps > 0.0_dp .AND. EnforceDirichlet ) THEN
+      n = 0
+      DO i=1,StiffMatrix % NumberOfRows
+        IF( StiffMatrix % ConstrainedDOF(i) ) CYCLE
+        RegDiag = RegDiag + ABS( StiffMatrix % Values( StiffMatrix % Diag(i) ) )
+        n = n + 1
+      END DO
+      IF( n > 0 ) RegDiag = RegDiag / n
+    END IF
+
     ALLOCATE( iperm(SIZE(Solver % Variable % Perm)) )
     iperm = 0
     DO i=1,SIZE(Solver % Variable % Perm)
@@ -5979,6 +6018,26 @@ RECURSIVE SUBROUTINE SolveWithLinearRestriction( StiffMatrix, ForceVector, &
                 CALL ZeroRow(CollectionMatrix,k)
                 CollectionVector(k) = 0
                 CALL SetMatrixElement(CollectionMatrix,k,k,1._dp)
+              ELSE IF( RegEps > 0.0_dp ) THEN
+                ! The constraint of a fixed edge (or face) dof is redundant if the meshes match, but
+                ! otherwise it is needed. Hence do not drop it but add a tiny diagonal -d such that the
+                ! Lagrange multiplier is unique. The size is relative to the Schur complement B*A^(-1)*B^T.
+                ! If all dofs of the row are fixed (in this partition) use the mean diagonal instead.
+                RegSum = 0.0_dp
+                rowsum = 0.0_dp
+                DO j=RestMatrix % Rows(i),RestMatrix % Rows(i+1)-1
+                  colj = RestMatrix % Cols(j)
+                  IF( colj <= 0 .OR. colj > StiffMatrix % NumberOfRows ) CYCLE
+                  rowsum = rowsum + RestMatrix % Values(j)**2
+                  IF( StiffMatrix % ConstrainedDOF(colj) ) CYCLE
+                  val = ABS( StiffMatrix % Values( StiffMatrix % Diag(colj) ) )
+                  IF( val > 0.0_dp ) RegSum = RegSum + RestMatrix % Values(j)**2 / val
+                END DO
+                IF( RegSum <= 0.0_dp .AND. RegDiag > 0.0_dp ) RegSum = rowsum / RegDiag
+                IF( RegSum > 0.0_dp ) THEN
+                  CALL AddToMatrixElement(CollectionMatrix,k,k,-RegEps*RegSum)
+                  NoRegRows = NoRegRows + 1
+                END IF
               END IF
             END IF
           END IF
@@ -6003,6 +6062,10 @@ RECURSIVE SUBROUTINE SolveWithLinearRestriction( StiffMatrix, ForceVector, &
     IF( NoEmptyRows > 0 ) THEN
       CALL Info(Caller,'Constraint Matrix has '//I2S(NoEmptyRows)// &
           ' empty rows out of '//I2S(RestMatrix % NumberOfRows),Level=6 )
+    END IF
+
+    IF( NoRegRows > 0 ) THEN
+      CALL Info(Caller,'Regularized constraints of fixed edge dofs: '//I2S(NoRegRows),Level=6 )
     END IF
 
     CALL Info(Caller,'Finished Adding ConstraintMatrix',Level=12)

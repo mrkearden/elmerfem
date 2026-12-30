@@ -4561,7 +4561,6 @@ END FUNCTION SearchNodeL
     LOGICAL :: IsCut, IsMore, stat
     LOGICAL :: ElemCut(8)
     INTEGER :: SgnNode, CutCnt, LocalInds(4), m, n, t, i
-    TYPE(Element_t), POINTER :: pElement
     REAL(KIND=dp) :: Ssum0, Ssum, u, v, w, x, y, z, Basis(4), detJ
     REAL(KIND=dp), ALLOCATABLE, SAVE :: IPtmp(:,:)
     TYPE( GaussIntegrationPoints_t ) :: IP
@@ -4626,10 +4625,8 @@ END FUNCTION SearchNodeL
           x = SUM(Basis(1:m)*PieceNodes % x(1:m))
           y = SUM(Basis(1:m)*PieceNodes % y(1:m))
           z = SUM(Basis(1:m)*PieceNodes % z(1:m))
-          pElement => PieceElement
-
           ! Find the corresponding local coordinates of the real element.
-          CALL GlobalToLocal( u, v, w, x, y, z, pElement, ElemNodes ) 
+          CALL GlobalToLocal( u, v, w, x, y, z, Element, ElemNodes ) 
 
           ! We need temporal space since IP and IntegStuff refer to the same arrays!
           IpTmp(1,i) = u
@@ -4680,7 +4677,9 @@ END FUNCTION SearchNodeL
     INTEGER :: AdaptOrder, AdaptNp, Np, RelOrder, BaseNp, BaseRelOrder
     REAL(KIND=dp) :: MinLim, MaxLim, MinV, MaxV, V
     LOGICAL :: UseAdapt, Found,ElementalRule
-    LOGICAL :: ElementalRelRule, RelStated(8)
+    ! Stated and ParsedOrder are here since nvfortran does not allow a BLOCK in OpenMP critical
+    LOGICAL :: ElementalRelRule, RelStated(8), Stated(8)
+    INTEGER :: ParsedOrder(8)
     INTEGER :: i,j,n,ElementalNp(8),ElementalRelOrder(8),prevVisited = -1
     LOGICAL :: Debug, InitDone, pRef, IsBC, prevIsBC, AdaptSplit, UseNameSpace, EdgePRef
     INTEGER :: EdgeBasisDegree
@@ -4826,17 +4825,13 @@ END FUNCTION SearchNodeL
       ! boundary of a tetrahedron being a triangle.
       GaussDef = ListGetString( pSolver % Values,'Element Relative Integration Order',Found )
       IF( Found ) THEN
-        BLOCK
-          INTEGER :: ParsedOrder(8)
-          LOGICAL :: Stated(8)
-          CALL ParseElementalGaussRules( GaussDef, ParsedOrder, Stated )
-          DO i=1,8
-            IF( Stated(i) ) THEN
-              ElementalRelOrder(i) = ParsedOrder(i)
-              RelStated(i) = .TRUE.
-            END IF
-          END DO
-        END BLOCK
+        CALL ParseElementalGaussRules( GaussDef, ParsedOrder, Stated )
+        DO i=1,8
+          IF( Stated(i) ) THEN
+            ElementalRelOrder(i) = ParsedOrder(i)
+            RelStated(i) = .TRUE.
+          END IF
+        END DO
       END IF
       ElementalRelRule = ANY( RelStated )
       AdaptNp = 0

@@ -75,6 +75,122 @@ MODULE Multigrid
 CONTAINS
 
 !------------------------------------------------------------------------------
+!> When multigrid is used as a preconditioner, the solver of the coarsest level
+!> would inherit it, and call itself without an end. So use ILU0 there, unless
+!> the user has chosen the preconditioner with the "mglowest:" namespace. The
+!> limit for the iterations is meant for the multigrid preconditioned iteration,
+!> so it is not inherited either, if it is small.
+!------------------------------------------------------------------------------
+  SUBROUTINE LowestLevelDefaults( Params )
+!------------------------------------------------------------------------------
+    TYPE(ValueList_t), POINTER :: Params
+!------------------------------------------------------------------------------
+    INTEGER, PARAMETER :: MinIterations = 500
+    LOGICAL :: Found
+!------------------------------------------------------------------------------
+    IF( ListCheckPresent( Params,'mglowest: Linear System Preconditioning' ) ) RETURN
+    IF( ListGetString( Params,'Linear System Preconditioning',Found ) /= 'multigrid' ) RETURN
+
+    CALL Info('LowestLevelDefaults','Using ILU0 as the preconditioner of the coarsest level',Level=6)
+    CALL ListAddString( Params,'mglowest: Linear System Preconditioning','ilu0' )
+
+    IF( .NOT. ListCheckPresent( Params,'mglowest: Linear System Max Iterations' ) ) THEN
+      CALL ListAddInteger( Params,'mglowest: Linear System Max Iterations', &
+          MAX( MinIterations, ListGetInteger( Params,'Linear System Max Iterations',Found ) ) )
+    END IF
+!------------------------------------------------------------------------------
+  END SUBROUTINE LowestLevelDefaults
+!------------------------------------------------------------------------------
+
+
+!------------------------------------------------------------------------------
+!> After ParallelInitSolve the owner of a shared dof has the sum of the right-hand
+!> side contributions, but the other partitions still have their own ones. Remove
+!> them, as otherwise they are counted twice when the residual is restricted to
+!> the next level.
+!------------------------------------------------------------------------------
+  SUBROUTINE ZeroNotOwned( A, b )
+!------------------------------------------------------------------------------
+    TYPE(Matrix_t) :: A
+    REAL(KIND=dp) CONTIG :: b(:)
+!------------------------------------------------------------------------------
+    INTEGER :: i
+!------------------------------------------------------------------------------
+    DO i=1,A % NumberOfRows
+      IF( A % ParallelInfo % NeighbourList(i) % Neighbours(1) /= ParEnv % MyPE ) b(i) = 0.0_dp
+    END DO
+!------------------------------------------------------------------------------
+  END SUBROUTINE ZeroNotOwned
+!------------------------------------------------------------------------------
+
+
+!------------------------------------------------------------------------------
+!> When multigrid is the linear solver, and not a preconditioner, tell if it did
+!> not converge. The flag of the variable is set also when it did, as the solver of
+!> the coarsest level has left its own status there. A limit of just one cycle is
+!> taken as intentional, and so are the few cycles in the blocks of a block solver.
+!------------------------------------------------------------------------------
+  SUBROUTINE CheckConvergence( Caller, Solver, Level, MaxIter, Residual, Tolerance )
+!------------------------------------------------------------------------------
+    CHARACTER(LEN=*) :: Caller
+    TYPE(Solver_t) :: Solver
+    INTEGER :: Level, MaxIter
+    REAL(KIND=dp) :: Residual, Tolerance   !< The residual is relative to the rhs
+!------------------------------------------------------------------------------
+    LOGICAL :: Found, Quiet
+    CHARACTER(LEN=MAX_NAME_LEN) :: Str
+!------------------------------------------------------------------------------
+    IF( Level /= Solver % MultiGridTotal ) RETURN
+    IF( ListGetString( Solver % Values,'Linear System Solver',Found ) /= 'multigrid' ) RETURN
+
+    IF( Residual < Tolerance ) THEN
+      IF( ASSOCIATED( Solver % Variable ) ) Solver % Variable % LinConverged = 1
+      RETURN
+    END IF
+    IF( ASSOCIATED( Solver % Variable ) ) Solver % Variable % LinConverged = 0
+    IF( MaxIter <= 1 .OR. ParEnv % MyPE /= 0 ) RETURN
+    IF( ListGetLogical( Solver % Values,'Block Solver',Found ) ) RETURN
+
+    WRITE( Str,'(A,I0,A,ES10.3,A,ES10.3)') 'Multigrid did not converge in ',MaxIter, &
+        ' cycles, relative residual: ',Residual,' tolerance: ',Tolerance
+
+    ! The same keyword silences the iterative solvers too.
+    Quiet = .NOT. ListGetLogical( Solver % Values,'Linear System Abort Not Converged',Found )
+    IF( Found .AND. Quiet ) THEN
+      CALL Info( Caller, Str, Level=6 )
+    ELSE
+      CALL Warn( Caller, Str )
+    END IF
+!------------------------------------------------------------------------------
+  END SUBROUTINE CheckConvergence
+!------------------------------------------------------------------------------
+
+
+!------------------------------------------------------------------------------
+!> The weight of the interpolation from the next coarser level. The equation may have
+!> been scaled as (DAD)y=Db, where x=Dy. The interpolation P is for the original x, as
+!> even a constant x gives an y that the coarse level cannot present. So D^(-1)P is
+!> used for y, and the coarse matrix is that of the original system.
+!------------------------------------------------------------------------------
+  FUNCTION InterpolationWeight( A ) RESULT ( Weight )
+!------------------------------------------------------------------------------
+    TYPE(Matrix_t) :: A
+    REAL(KIND=dp), ALLOCATABLE :: Weight(:)
+!------------------------------------------------------------------------------
+    INTEGER :: n
+!------------------------------------------------------------------------------
+    n = A % NumberOfRows
+    ALLOCATE( Weight(n) )
+    Weight = 1.0_dp
+    IF( A % ScalingMethod == 1 .AND. ASSOCIATED( A % DiagScaling ) ) THEN
+      Weight(1:n) = 1.0_dp / A % DiagScaling(1:n)
+    END IF
+!------------------------------------------------------------------------------
+  END FUNCTION InterpolationWeight
+!------------------------------------------------------------------------------
+
+
+!------------------------------------------------------------------------------
 !> Multigrid solution subroutine common for all different multilevel strategies.
 !> Multigrid methods include own developments of geometric, algebraic, clustering
 !> and p-element versions.
@@ -90,7 +206,7 @@ CONTAINS
        TYPE(Solver_t) :: Solver
        REAL(KIND=dp) CONTIG :: ForceVector(:), Solution(:)
 !------------------------------------------------------------------------------
-       LOGICAL :: Found, Algebraic, Cluster, Geometric, Pelement, MarkReady
+       LOGICAL :: Found, MarkReady
        TYPE(ValueList_t), POINTER :: Params
        CHARACTER(:), ALLOCATABLE :: MGMethod
 
@@ -159,7 +275,7 @@ CONTAINS
        TYPE(Solver_t), POINTER :: PSolver
 
 
-       INTEGER :: i,j,k,l,m,n,n2,k1,k2,iter,MaxIter = 100,ndofs
+       INTEGER :: i,k,n,n2,iter,MaxIter
        CHARACTER(:), ALLOCATABLE :: Path,str,mgname, LowestSolver
        LOGICAL :: Condition, Found, Parallel, Project,Transient, LIter
 
@@ -168,6 +284,7 @@ CONTAINS
 
        REAL(KIND=dp), POINTER :: Residual2(:), Solution2(:)
        REAL(KIND=dp), ALLOCATABLE, TARGET :: Residual(:)
+       REAL(KIND=dp), ALLOCATABLE :: Weight(:)
        REAL(KIND=dp) :: ResidualNorm, RHSNorm, Tolerance, ILUTOL, tmp
        TYPE(ValueList_t), POINTER :: Params
        REAL(KIND=dp) :: tt
@@ -187,7 +304,7 @@ CONTAINS
        Residual = 0.0d0
 
 
-       RHSNorm = ParallelReduction(SQRT(SUM(ForceVector**2)))
+       RHSNorm = SQRT(ParallelReduction(SUM(ForceVector(1:n)**2)))
 
 !      A zero right-hand side would divide by zero here and turn every residual
 !      ratio below into a NaN, which the divergence test then reports as
@@ -221,6 +338,7 @@ CONTAINS
        ELSE IF ( Level <= 1 ) THEN
 
 
+          CALL LowestLevelDefaults( Params )
           CALL ListPushNamespace('mglowest:')
 
           CALL ListAddLogical( Params,'mglowest: Linear System Free Factorization', .FALSE. )
@@ -292,6 +410,7 @@ CONTAINS
           CALL ParallelInitSolve( Matrix1, Solution, &
                   ForceVector, Residual, NewLinearSystem )
           PMatrix => ParallelMatrix( Matrix1 )
+          CALL ZeroNotOwned( Matrix1, ForceVector )
        END IF
 
        CALL MGmv( Matrix1, Solution, Residual, .TRUE. )
@@ -404,6 +523,8 @@ CONTAINS
        ProjPN => MeshProjector( Mesh2, Mesh1, Trans = .TRUE. )
        ProjQT => MeshProjector( Mesh2, Mesh1, Trans = .TRUE. )
 
+       Weight = InterpolationWeight( Matrix1 )
+
        Project = ListGetLogical( Params, 'MG Project Matrix', Found )
        IF ( .NOT. Found ) Project = .TRUE.
 
@@ -513,18 +634,15 @@ CONTAINS
           ResidualNorm = GMGSweep()
 
           WRITE(Message,'(A,I0,A,I0,A,2E20.12E3)') 'MG Residual at level: ', &
-                 Level, ' iter: ', iter,' is:', ResidualNorm/RHSNorm, ResidualNorm
+                 Level, ' iter: ', iter,' is:', ResidualNorm, ResidualNorm*RHSNorm
           CALL Info( 'GMGSolve', Message, Level=5 )
 
           IF( ResidualNorm /= ResidualNorm .OR. ResidualNorm > 1.0d50 ) THEN
              CALL Fatal('GMGSolve','We seem to have diverged')
           END IF
 
-          IF( Level == Solver % MultiGridTotal ) THEN
-            IF ( ResidualNorm/RHSNorm < Tolerance ) EXIT
-          ELSE
-            IF ( ResidualNorm < Tolerance ) EXIT
-          END IF
+          ! The system has been normalized, so this is relative to the right-hand side.
+          IF ( ResidualNorm < Tolerance ) EXIT
        END DO
 
 
@@ -551,6 +669,7 @@ CONTAINS
        END IF
 
 
+       CALL CheckConvergence( 'GMGSolve', Solver, Level, MaxIter, ResidualNorm, Tolerance )
        RETURN
 !------------------------------------------------------------------------------
 
@@ -560,12 +679,11 @@ CONTAINS
 !------------------------------------------------------------------------------
     RECURSIVE FUNCTION GMGSweep() RESULT(RNorm)
 !------------------------------------------------------------------------------
-       INTEGER :: i,j,Rounds
+       INTEGER :: i
        LOGICAL :: Found
        REAL(KIND=dp) :: RNorm
 !------------------------------------------------------------------------------
        INTEGER :: Sweeps
-       REAL(KIND=dp) :: Bnorm
        INTEGER, POINTER :: Iters(:)
        REAL(KIND=dp), POINTER :: R1(:),R2(:)
 !------------------------------------------------------------------------------
@@ -596,6 +714,7 @@ CONTAINS
 !     Project current residual to the lower level mesh:
 !     -------------------------------------------------
       CALL Info('GMGSweep','Projecting residual to lower level mesh',Level=12)
+      Residual(1:n) = Weight(1:n) * Residual(1:n)
       DO i=1,DOFs
          R2 => Residual2(i:n2:DOFs)
          R1 => Residual (i:n :DOFs)
@@ -630,7 +749,7 @@ CONTAINS
       END DO
       CALL Info('GMGSweep','Projector applied',Level=20)
 
-      Solution(1:n) = Solution(1:n) + Residual(1:n)
+      Solution(1:n) = Solution(1:n) + Weight(1:n) * Residual(1:n)
 !
 !     Post smoothing:
 !     ---------------
@@ -659,8 +778,8 @@ CONTAINS
 !------------------------------------------------------------------------------
       INTEGER, POINTER :: L1(:), L2(:), InvPermB(:)
       REAL(KIND=dp) :: s
-      REAL(KIND=dp), POINTER :: R1(:),R2(:), bvals(:)
-      INTEGER :: i,j,k,l,m,NA,NB,N,k1,k2,k3,ni,nj,RDOF,CDOF,k_a,m_q,dof
+      REAL(KIND=dp), POINTER :: R1(:),R2(:)
+      INTEGER :: i,j,k,l,NA,NB,N,k1,k2,ni,nj,RDOF,CDOF
 !------------------------------------------------------------------------------
 
       NA = A % NumberOfRows
@@ -720,7 +839,7 @@ CONTAINS
                IF ( l > 0 ) THEN
                   ni = ni + 1
                   L1(ni) = l
-                  R1(ni) = P % Values(k)
+                  R1(ni) = P % Values(k) * Weight(l)
                END IF
             END DO
 
@@ -739,7 +858,7 @@ CONTAINS
                   IF ( l > 0 ) THEN
                      nj = nj + 1
                      L2(nj) = l
-                     R2(l)  = Q % Values(k)
+                     R2(l)  = Q % Values(k) * Weight(l)
                   END IF
                END DO
 
@@ -799,7 +918,7 @@ CONTAINS
                         nj = nj + 1
                         L2(nj)  = l
                         DO CDOF=1,DOFs
-                           R2(DOFs*(l-1)+CDOF) = Q % Values(k)
+                           R2(DOFs*(l-1)+CDOF) = Q % Values(k) * Weight(DOFs*(l-1)+CDOF)
                         END DO
                      END IF
                   END DO
@@ -818,7 +937,7 @@ CONTAINS
                         DO l = A % Rows(k2)+CDOF, A % Rows(k2+1)-1, DOFs
                            s = s + R2(A % Cols(l)) * A % Values(l)
                         END DO
-                        B % Values(j+CDOF) = B % Values(j+CDOF) + s * R1(k)
+                        B % Values(j+CDOF) = B % Values(j+CDOF) + s * R1(k) * Weight(k2)
                      END DO
                      R2(DOFs*(L2(1:nj)-1)+CDOF+1) = 0.0d0
                   END DO
@@ -918,30 +1037,26 @@ CONTAINS
        TYPE(Solver_t), TARGET :: Solver
        REAL(KIND=dp), TARGET CONTIG :: ForceVector(:), Solution(:)
 !------------------------------------------------------------------------------
-       TYPE(Variable_t), POINTER :: Variable1, TimeVar, SaveVariable
+       TYPE(Variable_t), POINTER :: Variable1, SaveVariable
        TYPE(Matrix_t), POINTER :: Matrix2, PMatrix, SaveMatrix
        TYPE(Solver_t), POINTER :: PSolver
 
-       INTEGER :: i,j,j2,k,l,m,n,n2,k1,k2,iter,MaxIter = 100, RDOF, CDOF,ndofs
-       LOGICAL :: Condition, Found, Parallel, Project,Transient, EdgeBasis, LFact
-       CHARACTER(:), ALLOCATABLE :: Path,str,mgname, LowestSolver
+       INTEGER :: i,j,j2,k,l,m,n,n2,iter,MaxIter
+       LOGICAL :: Condition, Found, Parallel, EdgeBasis, LFact
+       CHARACTER(:), ALLOCATABLE :: str,LowestSolver
 
-       TYPE(Matrix_t), POINTER :: ProjPN, ProjQT
-       INTEGER, POINTER :: Permutation(:), Permutation2(:), Indexes(:), Deg(:), &
-                PatLevel(:), iPerm(:),dum(:)
+       INTEGER, POINTER :: Permutation(:), Indexes(:), Deg(:), &
+                PatLevel(:), iPerm(:)
 
        REAL(KIND=dp) :: ResidualNorm, RHSNorm, Tolerance, ILUTOL, tmp
-       REAL(KIND=dp), POINTER CONTIG :: Residual(:), Residual2(:), Solution2(:), &
-               SaveVals(:), Basis(:)
+       REAL(KIND=dp), POINTER CONTIG :: Residual(:), Residual2(:), Solution2(:)
+       REAL(KIND=dp), POINTER, SAVE :: Degree(:)
 
-       REAL(KIND=dp), POINTER, SAVE :: SolutionStore(:,:), Degree(:)
-
-       REAL(KIND=dp) :: tt, detJ
-       LOGICAL :: NewLinearSystem, stat, LIter
+       REAL(KIND=dp) :: tt
+       LOGICAL :: NewLinearSystem, LIter
 
        SAVE NewLinearSystem
 
-       TYPE(Nodes_t), SAVE :: Nodes
        TYPE(Element_t), POINTER :: Element
        TYPE(ValueList_t), POINTER :: Params
 
@@ -971,6 +1086,7 @@ CONTAINS
 !      If at lowest level, solve directly:
 !      -----------------------------------
        IF ( Level <= 1 ) THEN
+          CALL LowestLevelDefaults( Params )
           CALL ListPushNamespace('mglowest:')
 
           CALL ListAddLogical( Params,'mglowest: Linear System Free Factorization', .FALSE. )
@@ -1054,6 +1170,7 @@ CONTAINS
        IF ( Parallel ) THEN
           CALL ParallelInitSolve(Matrix1,Solution,ForceVector,Residual,NewLinearSystem)
           PMatrix => ParallelMatrix(Matrix1)
+          CALL ZeroNotOwned( Matrix1, ForceVector )
        END IF
 !
 !      Compute residual:
@@ -1270,7 +1387,7 @@ CONTAINS
            END DO
 
            j=0
-           DO i=1,n
+           DO i=1,SIZE(Matrix2 % Eperm) ! in the numbering of the finest level
              IF(Matrix2 % Eperm(i)>0) THEN
                j = j + 1
                k=(i-1)/DOFs+1
@@ -1388,6 +1505,7 @@ CONTAINS
        END IF
 
 
+       CALL CheckConvergence( 'PMGSolve', Solver, Level, MaxIter, ResidualNorm/RHSNorm, Tolerance )
        RETURN
 !------------------------------------------------------------------------------
 
@@ -1398,8 +1516,7 @@ CONTAINS
 !------------------------------------------------------------------------------
        IMPLICIT NONE
 
-       INTEGER :: i,j,Rounds
-       LOGICAL :: Found
+       INTEGER :: i,j
        REAL(KIND=dp) :: RNorm
 !------------------------------------------------------------------------------
 
@@ -1518,9 +1635,9 @@ CONTAINS
     TYPE(Matrix_t), POINTER :: ProjPN, ProjQT, ProjT
     TYPE(Solver_t), POINTER :: PSolver
 
-    INTEGER :: i,j,k,l,m,n,n2,k1,k2,iter,MaxIter = 100, DirectLimit, &
+    INTEGER :: i,k,n,n2,iter,MaxIter, DirectLimit, &
         MinLevel, InvLevel
-    LOGICAL :: Condition, Found, Parallel, EliminateDir, CoarseSave, RecomputeProjector
+    LOGICAL :: Condition, Found, Parallel, EliminateDir, CoarseSave
     CHARACTER(:), ALLOCATABLE :: str,IterMethod,FileName
     INTEGER, POINTER :: CF(:), InvCF(:)
     LOGICAL, POINTER :: Fixed(:)
@@ -1577,6 +1694,7 @@ CONTAINS
     IF(.NOT. GotIt) DirectLimit = 20
 
     IF ( Level <= 1 .OR. n < DirectLimit) THEN
+      CALL LowestLevelDefaults( Params )
       CALL ListPushNamespace('mglowest:')
 
       NewLinearSystem = .FALSE.
@@ -1836,6 +1954,7 @@ CONTAINS
       END IF
     END IF
 
+    CALL CheckConvergence( 'AMGSolve', Solver, Level, MaxIter, ResidualNorm, Tolerance )
     RETURN
 !------------------------------------------------------------------------------
 
@@ -1845,7 +1964,7 @@ CONTAINS
 !------------------------------------------------------------------------------
     RECURSIVE FUNCTION AMGSweep() RESULT(RNorm)
 !------------------------------------------------------------------------------
-      INTEGER :: i,j,Rounds
+      INTEGER :: i
       LOGICAL :: GotIt
       REAL(KIND=dp) :: RNorm
 !------------------------------------------------------------------------------
@@ -1995,7 +2114,7 @@ CONTAINS
        INTEGER :: i, j, k, Rounds
        REAL(KIND=dp), POINTER :: Ones(:), Zeros(:)
        REAL(KIND=dp) :: Limit, MaxRatio, Ratio
-       INTEGER :: cnods, RatioClasses(101)
+       INTEGER :: RatioClasses(101)
        LOGICAL :: GotIt
 
        Rounds = ListGetInteger(Params,'MG Compatible Relax Rounds',GotIt)
@@ -2115,12 +2234,11 @@ CONTAINS
     INTEGER, POINTER :: CF(:)
     INTEGER, POINTER, OPTIONAL :: InvCF(:)
 
-    INTEGER :: nods, cnods, newcands, Rounds, RatioClasses(101), elimnods, &
-        Component1, cj, CRiter
+    INTEGER :: nods, cnods, newcands, &
+        Component1, CRiter
     INTEGER, POINTER :: CandList(:)
     LOGICAL :: CompMat, PseudoGeometric, UseCR
     LOGICAL, POINTER :: Bonds(:)
-    REAL(KIND=dp), POINTER :: Ones(:), Zeros(:)
     INTEGER, POINTER :: Cols(:),Rows(:)
 
     Component1 = 1
@@ -2243,8 +2361,8 @@ CONTAINS
     INTEGER :: Components
 
     REAL(KIND=dp) :: NegLim, PosLim
-    INTEGER :: nods, cnods, diagsign, maxconn, posnew, negnew, MaxConns, MinConns
-    INTEGER :: i,j,k,cj,ci,ind, elimnods,posbonds,negbonds,measind
+    INTEGER :: nods, diagsign, maxconn, posnew, negnew, MaxConns, MinConns
+    INTEGER :: j,cj,ind, elimnods,posbonds,negbonds,measind
     INTEGER, POINTER :: Cols(:),Rows(:)
     LOGICAL :: debug, ElimDir, minmaxset, AllowPosLim
     REAL(KIND=dp), POINTER :: Values(:), measures(:)
@@ -2457,15 +2575,13 @@ CONTAINS
     LOGICAL, POINTER :: Bonds(:)
     TYPE(Matrix_t), POINTER  :: Amat
     INTEGER, POINTER :: Cands(:)
-    INTEGER :: Components, Component1
 
-    REAL(KIND=dp) :: NegLim, PosLim
-    INTEGER :: nods, cnods, diagsign, maxconn, posnew, negnew, MaxConns, MinConns
-    INTEGER :: i,j,k,cj,ci,ind, elimnods,posbonds,negbonds,measind
+    INTEGER :: nods
+    INTEGER :: j,cj,ind, elimnods
     INTEGER, POINTER :: Cols(:),Rows(:)
-    LOGICAL :: debug, ElimDir, minmaxset, AllowPosLim
-    REAL(KIND=dp), POINTER :: Values(:), measures(:)
-    REAL(KIND=dp) :: maxbond, minbond, dirlim, meas, measlim
+    LOGICAL :: debug, ElimDir
+    REAL(KIND=dp), POINTER :: Values(:)
+    REAL(KIND=dp) :: maxbond, dirlim
 
     debug = .FALSE.
     IF(debug) CALL Info('AMGBondsDirichlet','Marking the dirichlet conditions')
@@ -2525,12 +2641,12 @@ CONTAINS
     INTEGER, POINTER :: Cands(:)
     INTEGER :: Components
 
-    INTEGER :: nods, cnods, diagsign, maxconn, posnew, negnew, MaxConns, MinConns
-    INTEGER :: i,j,k,cj,ci,ind, elimnods,posbonds,nobonds,measind
+    INTEGER :: nods, maxconn, negnew, MaxConns, MinConns
+    INTEGER :: j,k,cj,ind, elimnods,nobonds,measind
     INTEGER, POINTER :: Cols(:),Rows(:)
     LOGICAL :: debug, ElimDir, minmaxset
     REAL(KIND=dp), POINTER :: Values(:), measures(:)
-    REAL(KIND=dp) :: maxbond, minbond, dirlim, meas, measlim, Neglim, &
+    REAL(KIND=dp) :: maxbond, dirlim, meas, measlim, Neglim, &
         x0, y0, z0, x1, y1, z1, s2, Pow
 
     debug = .FALSE.
@@ -2710,8 +2826,8 @@ CONTAINS
     INTEGER, POINTER :: Cands(:)
 
     REAL(KIND=dp) :: NegLim
-    INTEGER :: nods, cnods, anods, maxconn, negnew, MaxConns, MinConns
-    INTEGER :: i,j,k,cj,ci,ind, elimnods, negbonds, measind,j2
+    INTEGER :: nods, maxconn, negnew, MaxConns, MinConns
+    INTEGER :: j,cj,ind, elimnods, negbonds, measind,j2
     INTEGER, POINTER :: Cols(:),Rows(:)
     LOGICAL :: ElimDir
     REAL(KIND=dp), POINTER :: Values(:), measures(:)
@@ -2863,7 +2979,7 @@ CONTAINS
     TYPE(Matrix_t), POINTER  :: Amat
     INTEGER, POINTER :: Cands(:), CF(:)
 
-    INTEGER :: i, j, k, cj, ci, ind, nods, posnods
+    INTEGER :: j, cj, ind, nods, posnods
     INTEGER, POINTER :: Cols(:),Rows(:)
     LOGICAL :: ElimDir, AllowPosLim
     REAL(KIND=dp) :: maxbond, minbond, minbond2, PosLim, DirLim, diagvalue
@@ -3300,6 +3416,7 @@ CONTAINS
 
           IF(RefCon < MaxCon) THEN
 
+            minneigh = HUGE(minneigh)
             DO j=Rows(ind0),Rows(ind0+1)-1
               IF(.NOT. Bonds(j)) CYCLE
               cj = Cols(j)
@@ -3392,8 +3509,8 @@ CONTAINS
        REAL(KIND=dp), POINTER :: FValues(:)
        INTEGER, POINTER :: FRows(:), FCols(:), CoeffsInds(:)
        INTEGER, POINTER CONTIG :: PRows(:), PCols(:)
-       REAL(KIND=dp) :: bond, val, possum, negsum, poscsum, negcsum, diagsum, &
-           ProjLim, negbond, posbond, maxbond
+       REAL(KIND=dp) :: val, possum, negsum, poscsum, negcsum, diagsum, &
+           ProjLim, negbond, posbond
        LOGICAL :: Debug, AllocationsDone, DirectInterpolate, Lumping
        INTEGER :: inds(FSIZE), posinds(CSIZE), neginds(CSIZE), no, diag, InfoNode, &
            posno, negno, negi, posi, projnodes, DirectLimit, entries
@@ -3610,6 +3727,10 @@ CONTAINS
            posmax = 0.0
            posi = 0
            negi = 0
+
+           IF(Lumping .AND. diag == 0) THEN
+             CALL Fatal('InterpolateFineToCoarse','Diagonal entry not found for lumping!')
+           END IF
 
            IF(Lumping) THEN
              coeffs(diag) = coeffs(diag) - SUM(coeffs(1:no))
@@ -3902,18 +4023,18 @@ CONTAINS
        TYPE(Matrix_t), POINTER :: Projector
 !------------------------------------------------------------------------------
        INTEGER, PARAMETER :: FSIZE=1000, CSIZE=100
-       INTEGER :: i, j, k, l, Fdofs, Cdofs, ind, ci, cj, Component1, Components, node
+       INTEGER :: i, j, k, Fdofs, Cdofs, ind, ci, cj, Component1, Components, node
        REAL(KIND=dp), POINTER CONTIG :: PValues(:)
        REAL(KIND=dp), POINTER :: FValues(:)
        INTEGER, POINTER :: FRows(:), FCols(:), CoeffsInds(:)
        INTEGER, POINTER CONTIG :: PRows(:), PCols(:)
-       REAL(KIND=dp) :: bond, val, possum, negsum, poscsum, negcsum, diagsum, &
-           ProjLim, negbond, posbond, maxbond
-       LOGICAL :: Debug, AllocationsDone, DirectInterpolate, Lumping
-       INTEGER :: inds(FSIZE), posinds(CSIZE), neginds(CSIZE), no, diag, InfoNode, &
-           posno, negno, negi, posi, projnodes, DirectLimit, InfoLevel
-       REAL(KIND=dp) :: coeffs(FSIZE), poscoeffs(CSIZE), negcoeffs(CSIZE), wsum, &
-           refbond, posmax, negmax, x0, y0, z0, x1, y1, z1, s2, Pow
+       REAL(KIND=dp) :: val, possum, &
+           ProjLim
+       LOGICAL :: Debug, AllocationsDone, DirectInterpolate
+       INTEGER :: inds(FSIZE), posinds(CSIZE), no, InfoNode, &
+           projnodes, DirectLimit, InfoLevel
+       REAL(KIND=dp) :: coeffs(FSIZE), poscoeffs(CSIZE), &
+           posmax, x0, y0, z0, x1, y1, z1, s2, Pow
 
        Debug = .FALSE.
        Components = 1
@@ -4154,11 +4275,11 @@ CONTAINS
        REAL(KIND=dp), POINTER :: FValues(:)
        INTEGER, POINTER :: FRows(:), FCols(:), CoeffsInds(:)
        INTEGER, POINTER CONTIG :: PRows(:), PCols(:)
-       REAL(KIND=dp) :: bond, ProjLim, posbond, maxbond
+       REAL(KIND=dp) :: ProjLim
        LOGICAL :: Debug, AllocationsDone, DirectInterpolate, Lumping
        INTEGER :: inds(FSIZE), posinds(CSIZE), no, diag, InfoNode, posi, &
            DirectLimit, projnodes
-       REAL(KIND=dp) :: wsum, refbond, posmax
+       REAL(KIND=dp) :: wsum, posmax
 
        REAL(KIND=dp) :: poscoeffs(CSIZE), val, poscsum, possum, diagsum
        COMPLEX(KIND=dp) :: coeffs(FSIZE), cvalue
@@ -4340,6 +4461,10 @@ CONTAINS
            posmax = 0.0
            posi = 0
 
+           IF(diag == 0) THEN
+             CALL Fatal('InterpolateFineToCoarse','Diagonal entry not found among the coarse neighbours!')
+           END IF
+
            IF(Lumping) THEN
              coeffs(diag) = coeffs(diag) - SUM(coeffs(1:no))
            END IF
@@ -4457,10 +4582,9 @@ CONTAINS
 !------------------------------------------------------------------------------
       INTEGER :: direction
 
-      INTEGER :: i,j,Rounds, nods1, nods2, SaveLimit
+      INTEGER :: i,nods1, nods2, SaveLimit
       LOGICAL :: GotIt
       CHARACTER(:), ALLOCATABLE :: Filename
-      REAL(KIND=dp) :: RNorm
       REAL(KIND=dp), POINTER :: Ina(:), Inb(:), Outa(:), Outb(:)
 
       nods1 = Matrix1 % NumberOfRows
@@ -4701,7 +4825,7 @@ CONTAINS
        REAL(KIND=dp) CONTIG :: rx0(:),rx1(:)
 
        COMPLEX(KIND=dp) :: x0(n/2),x1(n/2), s
-       INTEGER :: i,j,k,j2,diag,l
+       INTEGER :: i,j,k,j2,l
        INTEGER, POINTER CONTIG :: Cols(:),Rows(:)
        REAL(KIND=dp), POINTER CONTIG :: Values(:)
 
@@ -4782,7 +4906,7 @@ CONTAINS
     INTEGER :: DOFs
     LOGICAL, OPTIONAL :: Trans
 !-------------------------------------------------------------------------------
-    INTEGER :: i,j,k,l,n
+    INTEGER :: i,j,k,n
     REAL(KIND=dp), POINTER CONTIG :: Values(:)
     LOGICAL :: LTrans
     INTEGER, POINTER CONTIG :: Rows(:), Cols(:)
@@ -4860,10 +4984,8 @@ CONTAINS
       TYPE(Matrix_t), POINTER :: A,P,R,B
       INTEGER :: DOFs
 !------------------------------------------------------------------------------
-      INTEGER, POINTER :: L1(:), L2(:)
-      REAL(KIND=dp) :: s, Epsilon
-      REAL(KIND=dp), POINTER :: R1(:),R2(:)
-      INTEGER :: i,ia,j,k,l,m,n,NA,NB,ci,cj,ck,cl,NoRow,i2,j2
+      REAL(KIND=dp) :: Epsilon
+      INTEGER :: i,ia,j,k,l,m,n,NA,NB,cj,ck,cl,NoRow,i2
       INTEGER :: TotalNonzeros
       LOGICAL :: AllocationsDone, GotIt
       INTEGER, ALLOCATABLE :: Ind(:), Row(:)
@@ -5013,7 +5135,7 @@ CONTAINS
     TYPE(Matrix_t) :: A
     CHARACTER(LEN=*) :: FileName
 
-    INTEGER :: i,j,k
+    INTEGER :: i,j
 
     PRINT *,'Saving matrix ',TRIM(FileName),' of size ',A % NumberOfRows
 
@@ -5062,16 +5184,18 @@ CONTAINS
     TYPE(Matrix_t), POINTER :: Matrix2, Pmatrix
     TYPE(Solver_t), POINTER :: PSolver
 
-    INTEGER :: i,j,k,l,m,n,n2,k1,k2,iter,MaxIter = 100, DirectLimit, &
-        MinLevel, OrigSize=0, InvLevel, Sweeps, npar
+    INTEGER :: i,j,k,n,n2,iter,MaxIter, DirectLimit, &
+        MinLevel, OrigSize=0, InvLevel, npar
     LOGICAL :: Condition, Found, Parallel, EliminateDir, CoarseSave, Liter
-    INTEGER, POINTER :: CF(:), InvCF(:), Iters(:), ParCF(:)
-    CHARACTER(:), ALLOCATABLE :: str,FileName,LowestSolver
+    INTEGER, POINTER :: CF(:), InvCF(:)
+    INTEGER, ALLOCATABLE :: ClusterId(:)
+    CHARACTER(:), ALLOCATABLE :: str,LowestSolver
 
     REAL(KIND=dp), ALLOCATABLE, TARGET :: Residual(:),  Solution2(:)
     REAL(KIND=dp), POINTER CONTIG :: Residual2(:)
     REAL(KIND=dp), POINTER :: TmpArray(:,:)
-    REAL(KIND=dp) :: ResidualNorm, RHSNorm, Tolerance, ILUTOL, Alpha, Rnorm
+    REAL(KIND=dp) :: ResidualNorm, RHSNorm, Tolerance, ILUTOL, Alpha
+    REAL(KIND=dp), ALLOCATABLE :: Weight(:)
     REAL(KIND=dp) :: tt, tmp
     TYPE(ValueList_t), POINTER :: Params
 
@@ -5102,7 +5226,7 @@ CONTAINS
     !-------------------------------------------------------------------
     Normalize = ListGetLogical( Params,'MG Normalize RHS',GotIt)
 
-    RHSNorm = ParallelReduction(SQRT(SUM(ForceVector**2)))
+    RHSNorm = SQRT(ParallelReduction(SUM(ForceVector(1:n)**2)))
 
     ! A zero right-hand side would divide by zero here and turn every residual
     ! ratio below into a NaN, which the divergence test then reports as
@@ -5148,6 +5272,7 @@ CONTAINS
       NewLinearSystem = .FALSE.
       IF(Level == 1 .AND. PRESENT(NewSystem)) NewSystem = .FALSE.
 
+      CALL LowestLevelDefaults( Params )
       CALL ListPushNamespace('mglowest:')
 
       LowestSolver = ListGetString(Params,'MG Lowest Linear Solver',Found)
@@ -5216,11 +5341,14 @@ CONTAINS
     END IF
 
 
+    Weight = InterpolationWeight( Matrix1 )
+
 !      Parallel initializations:
 !      -------------------------
     IF ( Parallel ) THEN
       CALL ParallelInitSolve( Matrix1, Solution, ForceVector, Residual )
       PMatrix => ParallelMatrix( Matrix1 )
+      CALL ZeroNotOwned( Matrix1, ForceVector )
     END IF
 
 !      Compute residual:
@@ -5261,60 +5389,7 @@ CONTAINS
       CALL ChooseClusterNodes(Matrix1, Solver, DOFs, EliminateDir, CF)
 
       IF( ParEnv % PEs > 1 ) THEN
-        BLOCK
-          INTEGER, POINTER :: MaxGDofs(:), CFPerm(:)
-          INTEGER :: n1, n2, j1, j2
-          TYPE (ParallelInfo_t), POINTER :: ParInfo
-
-          n1 = SIZE(CF)
-          n2 = MAXVAL(CF)
-
-          ParInfo => Matrix1 % ParallelInfo
-
-          !PRINT *,'Inintial CF range:',ParEnv % MyPe, MINVAL(CF), n2
-
-          ! Find out the largest initial global index related to each cluster
-          ALLOCATE(MaxGDofs(n2))
-          MaxGDofs = 0
-          DO i=1,n1
-            j = CF(i)
-            IF(j>0) MaxGDofs(j) = MAX(MaxGDofs(j),ParInfo % GlobalDofs(i))
-          END DO
-
-          ! Set the largest initial global index related to the dof
-          ALLOCATE(ParCF(n1))
-          ParCF = 0
-          DO i=1,n1
-            j = CF(i)
-            IF(j>0) ParCF(i) = MaxGDofs(j)
-          END DO
-          DEALLOCATE(MaxGDofs)
-
-          ! and communicate it in parallel
-          CALL ParallelSumVectorInt( Matrix1, ParCF, 2 )
-
-          ! Find out the largest initial global index related to the cluster
-          j1 = MINVAL(ParCF)
-          j2 = MAXVAL(ParCF)
-          ALLOCATE(CFPerm(j1:j2))
-          CFPerm = 0
-          k = 0
-          DO i=1,n1
-            j = ParCF(i)
-            IF(CFPerm(j)==0) THEN
-              k = k + 1
-              CFPerm(j) = k
-            END IF
-          END DO
-
-          ! Finally renumber the original clustering with parallel clustering
-          DO i=1,n1
-            CF(i) = CFPerm(ParCF(i))
-          END DO
-          DEALLOCATE(CFPerm)
-
-          !PRINT *,'New CF range:',ParEnv % Mype, MINVAL(CF), MAXVAL(CF)
-        END BLOCK
+        CALL ParallelClusters()
         CALL CRS_ClusterMatrixCreate( Matrix1, CF, Matrix2, DOFs)
 
 
@@ -5322,6 +5397,7 @@ CONTAINS
           ALLOCATE(Matrix2 % Diag(Matrix2 % NumberOfRows ))
         END IF
         CALL CRS_SortMatrix( Matrix2, .TRUE. )
+        CALL ClusterParallelInfo()
 
         ! Finalize creation of parallel structures
         Matrix2 % Solver => Solver
@@ -5329,6 +5405,8 @@ CONTAINS
       ELSE
         !      CALL CRS_InspectMatrix( Matrix1 )
         CALL CRS_ClusterMatrixCreate( Matrix1, CF, Matrix2, DOFs)
+        ! The incomplete factorizations need sorted rows.
+        CALL CRS_SortMatrix( Matrix2, .TRUE. )
         !      CALL CRS_InspectMatrix( Matrix2 )
       END IF
 
@@ -5444,6 +5522,7 @@ CONTAINS
 !      ------------
     DO iter = 1,MaxIter
       ResidualNorm = CMGSweep()
+      IF( Normalize ) ResidualNorm = ResidualNorm * RHSNorm
 
       WRITE(Message,'(A,I0,A,I0,A,2E20.12E3)') 'MG Residual at level: ', &
           Level, ' iter: ', iter,' is:', ResidualNorm/RHSNorm, ResidualNorm
@@ -5488,6 +5567,7 @@ CONTAINS
     WRITE(Message,'(A,I2)') 'Finishing level ',Level
     CALL Info('CMGSolve',Message,Level=10)
 
+    CALL CheckConvergence( 'CMGSolve', Solver, Level, MaxIter, ResidualNorm/RHSNorm, Tolerance )
     RETURN
 !------------------------------------------------------------------------------
 
@@ -5495,9 +5575,169 @@ CONTAINS
 
 
 !------------------------------------------------------------------------------
+!> Make the clustering the same in all partitions: the owner of a dof decides its
+!> cluster. A cluster is identified by the largest global number among the dofs its
+!> owner has in it. So also all the dofs of a cluster have the same owner.
+!------------------------------------------------------------------------------
+    SUBROUTINE ParallelClusters()
+!------------------------------------------------------------------------------
+      TYPE(ParallelInfo_t), POINTER :: PInfo
+      INTEGER, ALLOCATABLE :: MaxGDOF(:), Key(:), Order(:)
+      INTEGER :: i, c, pass, prev
+!------------------------------------------------------------------------------
+      PInfo => Matrix1 % ParallelInfo
+
+      ALLOCATE( MaxGDOF(DOFs*MAX(0,MAXVAL(CF))), ClusterId(n) )
+      MaxGDOF = 0
+      ClusterId = 0
+      DO pass=1,2
+        DO i=1,n
+          IF( PInfo % NeighbourList(i) % Neighbours(1) /= ParEnv % MyPE ) CYCLE
+          c = CoarseDof(i)
+          IF( c == 0 ) CYCLE
+          IF( pass == 1 ) THEN
+            MaxGDOF(c) = MAX( MaxGDOF(c), PInfo % GlobalDOFs(i) )
+          ELSE
+            ClusterId(i) = MaxGDOF(c)
+          END IF
+        END DO
+      END DO
+      CALL ParallelSumVectorInt( Matrix1, ClusterId, 2 )
+
+      ! Number the clusters of this partition. Zero means an eliminated dof.
+      Key = ClusterId(1:n:DOFs)
+      Order = [(i, i=1,SIZE(Key))]
+      CALL SortI( SIZE(Key), Key, Order )
+      c = 0
+      prev = 0
+      DO i=1,SIZE(Key)
+        IF( Key(i) /= prev ) c = c + 1
+        prev = Key(i)
+        CF(Order(i)) = c
+      END DO
+!------------------------------------------------------------------------------
+    END SUBROUTINE ParallelClusters
+!------------------------------------------------------------------------------
+
+
+!------------------------------------------------------------------------------
+!> The coarse dof of the i:th fine dof, zero if there is none.
+!------------------------------------------------------------------------------
+    FUNCTION CoarseDof( i ) RESULT( c )
+!------------------------------------------------------------------------------
+      INTEGER, INTENT(IN) :: i
+      INTEGER :: c
+!------------------------------------------------------------------------------
+      c = CF( (i-1)/DOFs+1 )
+      IF( c > 0 ) c = DOFs*(c-1) + MOD(i-1,DOFs) + 1
+!------------------------------------------------------------------------------
+    END FUNCTION CoarseDof
+!------------------------------------------------------------------------------
+
+
+!------------------------------------------------------------------------------
+!> Create the global numbering and the sharing partitions of the coarse dofs.
+!------------------------------------------------------------------------------
+    SUBROUTINE ClusterParallelInfo()
+!------------------------------------------------------------------------------
+      TYPE(ParallelInfo_t), POINTER :: Fine, Coarse
+      INTEGER, ALLOCATABLE :: Ind(:), Sharing(:)
+      INTEGER :: i, k, c, nc, MaxSharing
+!------------------------------------------------------------------------------
+      Fine => Matrix1 % ParallelInfo
+      nc = Matrix2 % NumberOfRows
+
+      ALLOCATE( Matrix2 % ParallelInfo )
+      Coarse => Matrix2 % ParallelInfo
+      ALLOCATE( Coarse % GlobalDOFs(nc), Coarse % GInterface(nc), &
+          Coarse % NeighbourList(nc), Coarse % Gorder(nc), Sharing(n) )
+
+      ! Start with the owner:
+      DO c=1,nc
+        Coarse % NeighbourList(c) % Neighbours => NULL()
+      END DO
+      DO i=1,n
+        c = CoarseDof(i)
+        IF( c == 0 ) CYCLE
+        Coarse % GlobalDOFs(c) = ClusterId(i)
+        CALL AddNeighbour( c, Fine % NeighbourList(i) % Neighbours(1) )
+      END DO
+
+      ! Only the owner knows all the partitions that share dofs of the cluster:
+      DO i=1,n
+        IF( Fine % NeighbourList(i) % Neighbours(1) /= ParEnv % MyPE ) CYCLE
+        c = CoarseDof(i)
+        IF( c == 0 ) CYCLE
+        DO k=2,SIZE( Fine % NeighbourList(i) % Neighbours )
+          CALL AddNeighbour( c, Fine % NeighbourList(i) % Neighbours(k) )
+        END DO
+      END DO
+
+      ! Send the lists to the others, one entry at a time:
+      MaxSharing = 1
+      DO c=1,nc
+        MaxSharing = MAX( MaxSharing, SIZE( Coarse % NeighbourList(c) % Neighbours ) )
+      END DO
+      MaxSharing = ParallelReduction( MaxSharing, 2 )
+
+      DO k=2,MaxSharing
+        Sharing = 0
+        DO i=1,n
+          IF( Fine % NeighbourList(i) % Neighbours(1) /= ParEnv % MyPE ) CYCLE
+          c = CoarseDof(i)
+          IF( c == 0 ) CYCLE
+          IF( k <= SIZE( Coarse % NeighbourList(c) % Neighbours ) ) &
+              Sharing(i) = Coarse % NeighbourList(c) % Neighbours(k) + 1
+        END DO
+        CALL ParallelSumVectorInt( Matrix1, Sharing, 2 )
+        DO i=1,n
+          IF( Sharing(i) > 0 ) CALL AddNeighbour( CoarseDof(i), Sharing(i)-1 )
+        END DO
+      END DO
+
+      DO c=1,nc
+        Coarse % GInterface(c) = SIZE( Coarse % NeighbourList(c) % Neighbours ) > 1
+      END DO
+
+      ! The order used in searching the dofs by their global numbers:
+      Ind = Coarse % GlobalDOFs
+      Coarse % Gorder = [(c, c=1,nc)]
+      CALL SortI( nc, Ind, Coarse % Gorder )
+
+      DEALLOCATE( ClusterId )
+!------------------------------------------------------------------------------
+    END SUBROUTINE ClusterParallelInfo
+!------------------------------------------------------------------------------
+
+
+!------------------------------------------------------------------------------
+!> Add a partition to the list of the coarse dof, if it is not there already.
+!------------------------------------------------------------------------------
+    SUBROUTINE AddNeighbour( c, pe )
+!------------------------------------------------------------------------------
+      INTEGER, INTENT(IN) :: c, pe
+      INTEGER, POINTER :: Old(:), New(:)
+!------------------------------------------------------------------------------
+      Old => Matrix2 % ParallelInfo % NeighbourList(c) % Neighbours
+      IF( ASSOCIATED( Old ) ) THEN
+        IF( ANY( Old == pe ) ) RETURN
+        ALLOCATE( New(SIZE(Old)+1) )
+        New(1:SIZE(Old)) = Old
+        DEALLOCATE( Old )
+      ELSE
+        ALLOCATE( New(1) )
+      END IF
+      New(SIZE(New)) = pe
+      Matrix2 % ParallelInfo % NeighbourList(c) % Neighbours => New
+!------------------------------------------------------------------------------
+    END SUBROUTINE AddNeighbour
+!------------------------------------------------------------------------------
+
+
+!------------------------------------------------------------------------------
     RECURSIVE FUNCTION CMGSweep() RESULT(RNorm)
 !------------------------------------------------------------------------------
-      INTEGER :: i,j,Rounds
+      INTEGER :: i
       LOGICAL :: GotIt
       REAL(KIND=dp) :: RNorm
 !------------------------------------------------------------------------------
@@ -5530,6 +5770,7 @@ CONTAINS
 !
 !      Project current residual to the lower level mesh:
 !      -------------------------------------------------
+      Residual(1:n) = Weight(1:n) * Residual(1:n)
       R1 => Residual(1:n)
       R2 => Residual2(1:n2)
 
@@ -5556,7 +5797,7 @@ CONTAINS
 
       CALL CRS_ClusterProject( CF, R2, R1, DOFs, Trans = .TRUE. )
 
-      Solution(1:n) = Solution(1:n) + Residual(1:n)
+      Solution(1:n) = Solution(1:n) + Weight(1:n) * Residual(1:n)
 
 !      Post smoothing:
 !      ---------------
@@ -5647,10 +5888,8 @@ CONTAINS
     INTEGER :: DOFs
     LOGICAL, OPTIONAL :: Trans
 !-------------------------------------------------------------------------------
-    INTEGER :: i,j,k,l,nv,nu
-    REAL(KIND=dp), POINTER CONTIG :: Values(:)
+    INTEGER :: i,j,k,nv,nu
     LOGICAL :: LTrans
-    INTEGER, POINTER CONTIG :: Rows(:), Cols(:)
 !-------------------------------------------------------------------------------
     LTrans = .FALSE.
     IF ( PRESENT( Trans ) ) LTrans = Trans
@@ -5714,15 +5953,12 @@ CONTAINS
       INTEGER, POINTER :: CF(:)
       INTEGER :: Components
 !------------------------------------------------------------------------------
-      INTEGER, POINTER :: L1(:), L2(:)
-      REAL(KIND=dp) :: s, Epsilon, rowsum
-      REAL(KIND=dp), POINTER :: R1(:),R2(:)
-      INTEGER :: i,ia,j,k,l,m,n,NA,NB,ci,cj,ck,cl,NoRow,i2,j2,indi,prevnewrow,&
+      REAL(KIND=dp) :: Epsilon, rowsum
+      INTEGER :: i,j,k,l,n,NA,NB,cj,NoRow,i2,indi,prevnewrow,&
           newrow,newcol
       INTEGER :: nodecj,comp,NmatA,NmatB,mati,NnodA,NnodB,nodi,TotalNonzeros
-      LOGICAL :: AllocationsDone, GotIt, debug, Normalize
-      INTEGER, ALLOCATABLE :: Ind(:), Row(:), Sizes(:), CumSizes(:), ClusterOrder(:), &
-          Interval(:,:)
+      LOGICAL :: AllocationsDone, GotIt, Normalize
+      INTEGER, ALLOCATABLE :: Ind(:), Row(:), Sizes(:), CumSizes(:), ClusterOrder(:)
 !------------------------------------------------------------------------------
 
       AllocationsDone = .FALSE.
@@ -5830,10 +6066,10 @@ CONTAINS
               IF(AllocationsDone) THEN
                 IF(newrow == newcol) B % Diag(newrow) = i2
                 B % Cols(i2) = newcol
-                B % Values(i2) = A % Values(j)
+                B % Values(i2) = Weight(i) * A % Values(j) * Weight(cj)
               END IF
             ELSE IF(AllocationsDone) THEN
-              B % Values(i2) = B % Values(i2) + A % Values(j)
+              B % Values(i2) = B % Values(i2) + Weight(i) * A % Values(j) * Weight(cj)
             END IF
           END DO
 
@@ -5883,10 +6119,10 @@ CONTAINS
                   IF(AllocationsDone) THEN
                     IF(newrow == newcol) B % Diag(newrow) = i2
                     B % Cols(i2) = newcol
-                    B % Values(i2) = A % Values(j)
+                    B % Values(i2) = Weight(mati) * A % Values(j) * Weight(cj)
                   END IF
                 ELSE IF(AllocationsDone) THEN
-                  B % Values(i2) = B % Values(i2) + A % Values(j)
+                  B % Values(i2) = B % Values(i2) + Weight(mati) * A % Values(j) * Weight(cj)
                 END IF
               END DO
               B % Rows(newrow+1) = B % Rows(newrow) + NoRow
@@ -5905,66 +6141,6 @@ CONTAINS
       END IF
 
 
-      IF( ParEnv % PEs > 1 .AND. ASSOCIATED(A % ParallelInfo) ) THEN
-        BLOCK
-          TYPE(ParallelInfo_t), POINTER :: ParInfoA, ParInfoB
-          INTEGER, POINTER :: MaxGDofs(:), NeighA(:), NeighB(:)
-
-          ParInfoA => A % ParallelInfo
-          ALLOCATE(B % ParallelInfo)
-          ParInfoB => B % ParallelInfo
-
-          k = B % NumberOfRows
-          ALLOCATE(ParInfoB % GlobalDofs(k), &
-              ParInfoB % GInterface(k), ParInfoB % NeighbourList(k) )
-
-          ParInfoB % GlobalDofs = 0
-          ParInfoB % Ginterface = .FALSE.
-          DO i=1,k
-            ParInfoB % NeighBourList(i) % Neighbours => NULL()
-          END DO
-
-          MaxGDofs => ParInfoB % GlobalDofs
-          DO i=1,A % NumberOfRows
-            j = CF(i)
-            IF(j>0) THEN
-              MaxGDofs(j) = MAX(MaxGDofs(j),ParInfoA % GlobalDofs(i))
-              IF(ParInfoA % Ginterface(i)) THEN
-                ParInfoB % GInterface(j) = .TRUE.
-                NeighA => ParInfoA % NeighbourList(i) % Neighbours
-                IF(.NOT. ASSOCIATED(NeighA)) CYCLE
-                IF(SIZE(NeighA)==0) CYCLE
-
-                n = 0
-                NeighB => ParInfoB % NeighbourList(j) % Neighbours
-                IF(ASSOCIATED(NeighB)) n = SIZE(NeighB)
-
-                IF(n == 0) THEN
-                  NULLIFY(NeighB)
-                  ALLOCATE(NeighB(SIZE(NeighA)))
-                  NeighB = NeighA
-                  ParInfoB % NeighbourList(j) % Neighbours => NeighB
-                  NULLIFY(NeighB)
-                ELSE
-                  n = SIZE(NeighB)
-                  DO k=1,SIZE(NeighA)
-                    l = NeighA(k)
-                    IF(.NOT. ANY(NeighB(1:n) == l) ) THEN
-                      NULLIFY(NeighB)
-                      ALLOCATE(NeighB(n+1))
-                      NeighB(1:n) = ParInfoB % NeighbourList(j) % Neighbours(1:n)
-                      n = n+1
-                      NeighB(n) = l
-                      DEALLOCATE(ParInfoB % NeighbourList(j) % Neighbours)
-                      ParInfoB % NeighbourList(j) % Neighbours => NeighB
-                    END IF
-                  END DO
-                END IF
-              END IF
-            END IF
-          END DO
-        END BLOCK
-      END IF
 
       IF(.FALSE.) THEN
         PRINT *,'Created Matrix'
@@ -6090,8 +6266,8 @@ CONTAINS
      LOGICAL :: TransientSimulation
      REAL(KIND=dp) :: dt, OrigDT, DTScal
 !------------------------------------------------------------------------------
-     LOGICAL :: stat, Found, GB, FirstTime=.TRUE., MeActive, NamespaceFound
-     INTEGER :: i, j, n, SolverAddr, BDOFs, execi, timestep, maxdim
+     LOGICAL :: stat, Found, MeActive, NamespaceFound
+     INTEGER :: i, n, execi, maxdim
      REAL(KIND=dp) :: st
      TYPE(Variable_t), POINTER :: TimeVar, IterV
      TYPE(Element_t), POINTER :: CurrentElement
@@ -6101,7 +6277,7 @@ CONTAINS
      INTEGER, ALLOCATABLE :: memb(:)
      TYPE(ValueList_t), POINTER :: Params
 
-     SAVE TimeVar, FirstTime
+     SAVE TimeVar
 !------------------------------------------------------------------------------
      CALL SetCurrentMesh( Model, Solver % Mesh )
      Model % Solver => Solver

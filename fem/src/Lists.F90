@@ -1609,25 +1609,13 @@ CONTAINS
     FUNCTION MeshProjector( Mesh1, Mesh2, &
          UseQuadrantTree, Trans ) RESULT( ProjectorMatrix )
 !------------------------------------------------------------------------------
+       USE MeshInterpolationInterface, ONLY : InterpolateMeshToMeshQ
        TYPE(Mesh_t) :: Mesh1, Mesh2
        LOGICAL, OPTIONAL :: UseQuadrantTree,Trans
        TYPE(Matrix_t), POINTER :: ProjectorMatrix
 !------------------------------------------------------------------------------
        TYPE(Projector_t), POINTER :: Projector
 !------------------------------------------------------------------------------
-       INTERFACE
-         SUBROUTINE InterpolateMeshToMeshQ( OldMesh, NewMesh, OldVariables, NewVariables, &
-             UseQuadrantTree, Projector, MaskName, FoundNodes, NewMaskPerm, KeepUnfoundNodes )
-           USE Types
-           TYPE(Variable_t), POINTER, OPTIONAL :: OldVariables, NewVariables
-           TYPE(Mesh_t), TARGET  :: OldMesh, NewMesh
-           LOGICAL, OPTIONAL :: UseQuadrantTree,FoundNodes(:)
-           CHARACTER(LEN=*),OPTIONAL :: MaskName
-           TYPE(Projector_t), POINTER, OPTIONAL :: Projector
-           INTEGER, OPTIONAL, POINTER :: NewMaskPerm(:)
-           LOGICAL, OPTIONAL :: KeepUnfoundNodes
-         END SUBROUTINE InterpolateMeshToMeshQ
-       END INTERFACE
 
        IF ( PRESENT(UseQuadrantTree) ) THEN
           CALL InterpolateMeshToMeshQ( Mesh1, Mesh2, &
@@ -1635,6 +1623,10 @@ CONTAINS
        ELSE
           CALL InterpolateMeshToMeshQ( Mesh1, Mesh2, Projector=Projector )
        END IF
+
+       ! There is no projector if the first mesh is empty.
+       ProjectorMatrix => NULL()
+       IF ( .NOT. ASSOCIATED(Projector) ) RETURN
 
        ProjectorMatrix => Projector % Matrix
        IF ( PRESENT(Trans) ) THEN
@@ -1655,6 +1647,7 @@ CONTAINS
     RECURSIVE FUNCTION VariableGet( Variables, Name, ThisOnly, MaskName, UnfoundFatal, &
            DoInterp ) RESULT(Var)
 !------------------------------------------------------------------------------
+      USE MeshInterpolationInterface, ONLY : InterpolateMeshToMesh
       TYPE(Variable_t), POINTER :: Variables
       CHARACTER(LEN=*) :: Name
       LOGICAL, OPTIONAL :: ThisOnly
@@ -1671,18 +1664,6 @@ CONTAINS
       REAL(KIND=dp) :: t1
       CHARACTER(:), ALLOCATABLE :: tmpname
 !------------------------------------------------------------------------------
-      INTERFACE
-        SUBROUTINE InterpolateMeshToMesh( OldMesh, NewMesh, OldVariables, &
-            NewVariables, UseQuadrantTree, Projector, MaskName, UnfoundNodes )
-          USE Types
-          TYPE(Variable_t), POINTER, OPTIONAL :: OldVariables, NewVariables
-          TYPE(Mesh_t), TARGET  :: OldMesh, NewMesh
-          LOGICAL, OPTIONAL :: UseQuadrantTree
-          LOGICAL, POINTER, OPTIONAL :: UnfoundNodes(:)
-          CHARACTER(LEN=*),OPTIONAL :: MaskName
-          TYPE(Projector_t), POINTER, OPTIONAL :: Projector
-        END SUBROUTINE InterpolateMeshToMesh
-      END INTERFACE
 !------------------------------------------------------------------------------
 
 
@@ -2533,6 +2514,53 @@ CONTAINS
      END IF
 !------------------------------------------------------------------------------
    END SUBROUTINE ListRename
+!------------------------------------------------------------------------------
+
+
+!------------------------------------------------------------------------------
+!> Replace a word in the names of all the keywords of the list, to have another
+!> spelling as a synonym. A keyword given with the new spelling too is not changed.
+!> The words must be in lower case, as the names in the list.
+!------------------------------------------------------------------------------
+   SUBROUTINE ListRenameWord( List, OldWord, NewWord )
+!------------------------------------------------------------------------------
+     TYPE(ValueList_t), POINTER :: List
+     CHARACTER(LEN=*) :: OldWord, NewWord
+!------------------------------------------------------------------------------
+     TYPE(ValueListEntry_t), POINTER :: ptr, ptr2
+     CHARACTER(:), ALLOCATABLE :: NewName
+     INTEGER :: i
+     LOGICAL :: Exists
+!------------------------------------------------------------------------------
+     IF(.NOT.ASSOCIATED(List)) RETURN
+
+     ptr => List % Head
+     DO WHILE( ASSOCIATED(ptr) )
+       i = INDEX( ptr % Name(1:ptr % NameLen), OldWord )
+       IF( i > 0 ) THEN
+         NewName = ptr % Name(1:i-1)//NewWord//ptr % Name(i+LEN(OldWord):ptr % NameLen)
+
+         Exists = .FALSE.
+         ptr2 => List % Head
+         DO WHILE( ASSOCIATED(ptr2) )
+           IF( ptr2 % Name(1:ptr2 % NameLen) == NewName ) Exists = .TRUE.
+           ptr2 => ptr2 % Next
+         END DO
+
+         IF( Exists ) THEN
+           CALL Warn('ListRenameWord','Ignoring "'//ptr % Name(1:ptr % NameLen)//&
+               '", since "'//NewName//'" is given too')
+         ELSE
+           CALL Info('ListRenameWord','Keyword "'//ptr % Name(1:ptr % NameLen)//&
+               '" is a synonym for "'//NewName//'"',Level=6)
+           ptr % Name = NewName
+           ptr % NameLen = LEN(NewName)
+         END IF
+       END IF
+       ptr => ptr % Next
+     END DO
+!------------------------------------------------------------------------------
+   END SUBROUTINE ListRenameWord
 !------------------------------------------------------------------------------
 
 
@@ -5262,8 +5290,8 @@ CONTAINS
                      T(count) = HUGE(1.0_dp)
                    END DO
                  END IF
-                 ! We found the values, nothing to do anymore. 
-                 RETURN
+                 ! We found the values of this variable, continue with the next one.
+                 CYCLE
                END IF
              END BLOCK
            END IF
@@ -6768,15 +6796,20 @@ CONTAINS
 !> vectorized ListGetElementRealVec share the values that they have cached for the last
 !> element. If the same handle is used for both kinds of calls on the same element,
 !> call this between them. It touches only the copy of the handle that the calling thread
-!> uses, so it may be called inside the parallel regions.
+!> uses, so it may be called inside the parallel regions. The handles of the components
+!> of a complex or a 3D keyword (HandleIm, Handle2, Handle3) are refreshed also.
 !------------------------------------------------------------------------------
-   SUBROUTINE ListRefreshHandle( Handle )
+   RECURSIVE SUBROUTINE ListRefreshHandle( Handle )
      TYPE(ValueHandle_t), TARGET :: Handle
      TYPE(ValueHandle_t), POINTER :: H
 
      H => ListThreadHandle( Handle )
      H % Element => NULL()
      H % LastIdx = 0
+
+     IF( ASSOCIATED( Handle % HandleIm ) ) CALL ListRefreshHandle( Handle % HandleIm )
+     IF( ASSOCIATED( Handle % Handle2 ) ) CALL ListRefreshHandle( Handle % Handle2 )
+     IF( ASSOCIATED( Handle % Handle3 ) ) CALL ListRefreshHandle( Handle % Handle3 )
 
    END SUBROUTINE ListRefreshHandle
 
@@ -7382,20 +7415,16 @@ CONTAINS
 !> Might not be economical if there are two keywords that toggle but usually
 !> we just fetch one keyword from the parents.
 !------------------------------------------------------------------------------
-  FUNCTION ListGetElementRealParent( Handle, Basis, Element, Found ) RESULT( RValue )
+  FUNCTION ListGetElementRealParent( Handle, Basis, Element, Found, GaussPoint ) RESULT( RValue )
 
      TYPE(ValueHandle_t) :: Handle
      TYPE(Element_t), OPTIONAL, POINTER :: Element
      REAL(KIND=dp), OPTIONAL :: Basis(:)
      LOGICAL, OPTIONAL :: Found
+     INTEGER, OPTIONAL :: GaussPoint
      REAL(KIND=dp) :: RValue
      LOGICAL :: IntFound
-     LOGICAL :: lefttest = .TRUE. ! first start with left test 1st
      TYPE(Element_t), POINTER :: Parent, PElement
-
-     SAVE lefttest
-
-     !$omp threadprivate(lefttest)
 
      ! Find the pointer to the element, if not given
      IF( PRESENT( Element ) ) THEN
@@ -7405,31 +7434,20 @@ CONTAINS
      END IF
 
      IntFound = .FALSE.
-     IF( lefttest) THEN
-       Parent => PElement % BoundaryInfo % Left
-     ELSE
-       Parent => PElement % BoundaryInfo % Right
-     END IF
+     Parent => PElement % BoundaryInfo % Left
 
      IF(ASSOCIATED(Parent)) THEN
-       RValue = ListGetElementReal( Handle, Basis, Parent, IntFound, PElement % NodeIndexes )
+       RValue = ListGetElementReal( Handle, Basis, Parent, IntFound, PElement % NodeIndexes, GaussPoint )
      ELSE
        Rvalue = 0.0_dp
      END IF
 
      ! If not found do the same thing with the other parent
      IF(.NOT. IntFound ) THEN
-       IF( lefttest) THEN
-         Parent => PElement % BoundaryInfo % Right
-       ELSE
-         Parent => PElement % BoundaryInfo % Left
-       END IF
+       Parent => PElement % BoundaryInfo % Right
        IF(ASSOCIATED(Parent)) THEN
-         RValue = ListGetElementReal( Handle, Basis, Parent, IntFound, PElement % NodeIndexes )
+         RValue = ListGetElementReal( Handle, Basis, Parent, IntFound, PElement % NodeIndexes, GaussPoint )
        END IF
-
-       ! reverse the order in which left and right parent are tested
-       IF( IntFound ) lefttest = .NOT. lefttest
      END IF
 
      IF( PRESENT( Found ) ) Found = IntFound
@@ -8243,6 +8261,43 @@ CONTAINS
 
 
 !------------------------------------------------------------------------------
+!> This is just a wrapper for getting a 3D real vector for parent.
+!------------------------------------------------------------------------------
+   FUNCTION ListGetElementReal3DParent( Handle,Basis,Element,Found,GaussPoint) RESULT(RValue3D)
+!------------------------------------------------------------------------------
+     TYPE(ValueHandle_t) :: Handle
+     REAL(KIND=dp), OPTIONAL :: Basis(:)
+     LOGICAL, OPTIONAL :: Found
+     TYPE(Element_t), POINTER, OPTIONAL :: Element
+     INTEGER, OPTIONAL :: GaussPoint
+     REAL(KIND=dp)  :: RValue3D(3)
+
+     LOGICAL :: Found1, Found2
+
+     IF(.NOT. ASSOCIATED( Handle % Handle2 ) ) THEN
+       CALL Fatal('ListGetElementReal3DParent','Initialize with 3D components!')
+     END IF
+
+     IF( Handle % NotPresentAnywhere .AND. Handle % Handle2 % NotPresentAnywhere &
+         .AND.  Handle % Handle3 % NotPresentAnywhere ) THEN
+       IF(PRESENT(Found)) Found = .FALSE.
+       RValue3D = 0.0_dp
+       RETURN
+     END IF
+
+     Rvalue3D(1) = ListGetElementRealParent(Handle,Basis,Element,Found,GaussPoint)
+     IF( PRESENT( Found ) ) Found1 = Found
+
+     Rvalue3D(2) = ListGetElementRealParent(Handle % Handle2,Basis,Element,Found,GaussPoint)
+     IF( PRESENT( Found ) ) Found2 = Found
+
+     Rvalue3D(3) = ListGetElementRealParent(Handle % Handle3,Basis,Element,Found,GaussPoint)
+     IF( PRESENT( Found ) ) Found = Found1 .OR. Found2 .OR. Found
+
+   END FUNCTION ListGetElementReal3DParent
+
+   
+!------------------------------------------------------------------------------
 !> This is a wrapper to get gradient of a real valued keyword with functional dependencies.
 !------------------------------------------------------------------------------
    FUNCTION ListGetElementRealGrad( Handle,dBasisdx,Element,Found,Indexes,tstep) RESULT(RGrad)
@@ -8555,7 +8610,9 @@ CONTAINS
          IF ( .NOT. ptr % LuaFun .AND. ngp > 1 ) THEN
            ! Collect the parameters of all points, then evaluate them in one go.
            BLOCK
-             REAL(KIND=dp) :: Tb(MAX(1,Handle % ParNo),ngp)
+             ! Allocatable since nvfortran rejects an automatic array sized by Handle here
+             REAL(KIND=dp), ALLOCATABLE :: Tb(:,:)
+             ALLOCATE( Tb(MAX(1,Handle % ParNo),ngp) )
              DO gp = 1, ngp
                DO j=1,Handle % ParNo
                  T(j) = SUM( BasisVec(gp,1:n) *  Handle % ParValues(j,1:n) )
@@ -9134,11 +9191,125 @@ CONTAINS
 
 
 !------------------------------------------------------------------------------
+!> Release the scratch space that a thread has allocated for a variable handle.
+!------------------------------------------------------------------------------
+   SUBROUTINE ListFreeVariableWork( Slot )
+     TYPE(VariableHandle_t) :: Slot
+
+     IF( ASSOCIATED( Slot % ipValues ) ) DEALLOCATE( Slot % ipValues )
+     IF( ASSOCIATED( Slot % ipValues3D ) ) DEALLOCATE( Slot % ipValues3D )
+     Slot % ipValues => NULL()
+     Slot % ipValues3D => NULL()
+     Slot % ipN = 0
+     Slot % ipN3D = 0
+     Slot % n = 0
+     Slot % Element => NULL()
+     Slot % ActiveElement = .FALSE.
+
+   END SUBROUTINE ListFreeVariableWork
+
+
+!------------------------------------------------------------------------------
+!> Release the scratch space of the handle and the copies of it for the threads.
+!------------------------------------------------------------------------------
+   SUBROUTINE ListFreeVariableHandleWork( Handle )
+     TYPE(VariableHandle_t) :: Handle
+     INTEGER :: i
+
+     CALL ListFreeVariableWork( Handle )
+     IF( ASSOCIATED( Handle % Work ) ) THEN
+       DO i=1,SIZE( Handle % Work )
+         CALL ListFreeVariableWork( Handle % Work(i) )
+       END DO
+       DEALLOCATE( Handle % Work )
+     END IF
+     Handle % Work => NULL()
+     Handle % nWork = 0
+
+   END SUBROUTINE ListFreeVariableHandleWork
+
+
+!------------------------------------------------------------------------------
+!> Create a copy of an initialized variable handle for each thread. Must be done outside the
+!> parallel regions. Without ThreadWork there are no copies, and each thread should then have
+!> a handle of its own.
+!------------------------------------------------------------------------------
+   SUBROUTINE ListAllocVariableHandleWork( Handle, ThreadWork )
+     TYPE(VariableHandle_t) :: Handle
+     LOGICAL, OPTIONAL :: ThreadWork
+     INTEGER :: i, nthr
+
+     nthr = 1
+     !$ nthr = omp_get_max_threads()
+
+     Handle % OwnerOnly = .FALSE.
+     IF( PRESENT( ThreadWork ) ) THEN
+       IF( .NOT. ThreadWork ) THEN
+         nthr = 1
+         Handle % OwnerOnly = .TRUE.
+       END IF
+     END IF
+     Handle % nWork = nthr
+     IF( nthr == 1 ) RETURN
+
+     ALLOCATE( Handle % Work(nthr-1) )
+     DO i=1,nthr-1
+       ASSOCIATE( W => Handle % Work(i) )
+         W % Variable => Handle % Variable
+         W % Values => Handle % Values
+         W % Perm => Handle % Perm
+         W % dofs = Handle % dofs
+         W % tstep = Handle % tstep
+         W % Found = Handle % Found
+         W % nWork = 0
+         W % OwnerOnly = .FALSE.
+         W % Work => NULL()
+         W % Element => NULL()
+         W % ipValues => NULL()
+         W % ipValues3D => NULL()
+         W % ipN = 0
+         W % ipN3D = 0
+         W % n = 0
+         W % ActiveElement = .FALSE.
+       END ASSOCIATE
+     END DO
+
+   END SUBROUTINE ListAllocVariableHandleWork
+
+
+!------------------------------------------------------------------------------
+!> The variable handle that the present thread works with. The first thread uses the handle
+!> itself, and thread number n > 1 uses the copy n-1 in the table Work.
+!------------------------------------------------------------------------------
+   FUNCTION ListThreadVariableHandle( Handle ) RESULT( H )
+     TYPE(VariableHandle_t), TARGET :: Handle
+     TYPE(VariableHandle_t), POINTER :: H
+     INTEGER :: tid
+
+     tid = 1
+     !$ tid = omp_get_thread_num() + 1
+
+     H => Handle
+     IF( tid == 1 .OR. Handle % OwnerOnly .OR. Handle % nWork == 0 ) THEN
+       ! A handle that was not found or not initialized is not used by the getters
+       RETURN
+     ELSE IF( tid > Handle % nWork ) THEN
+       CALL Fatal('ListThreadVariableHandle','Handle was initialized for '//I2S(Handle % nWork)//&
+           ' threads but it is used by thread '//I2S(tid)//'. The number of threads has &
+           &changed since the handle was initialized!')
+     ELSE
+       H => Handle % Work(tid-1)
+     END IF
+
+   END FUNCTION ListThreadVariableHandle
+
+
+!------------------------------------------------------------------------------
 !> Initializes the variable handle in a similar manner as the keyword handle is
 !> initialized. This handle is more compact. Does not support p-fields or
 !> Hcurl & Hdiv fields yet.
 !------------------------------------------------------------------------------
-   SUBROUTINE ListInitElementVariable( Handle, Name, USolver, UVariable, tStep, Found )
+   SUBROUTINE ListInitElementVariable( Handle, Name, USolver, UVariable, tStep, Found, ThreadWork )
 !------------------------------------------------------------------------------
      TYPE(VariableHandle_t) :: Handle
      CHARACTER(LEN=*), OPTIONAL  :: Name
@@ -9146,11 +9317,15 @@ CONTAINS
      TYPE(Variable_t), OPTIONAL, TARGET :: UVariable
      INTEGER, OPTIONAL :: tStep
      LOGICAL, OPTIONAL :: Found
+     LOGICAL, OPTIONAL :: ThreadWork
 
      REAL(KIND=dp), POINTER :: Values(:)
      TYPE(Variable_t), POINTER :: Variable
      TYPE(Solver_t)  , POINTER :: Solver
      TYPE(Element_t),  POINTER :: Element
+
+     ! Release the earlier scratch space and the copies for the threads
+     CALL ListFreeVariableHandleWork( Handle )
 
      Handle % Variable => NULL()
      Handle % Values => NULL()
@@ -9192,6 +9367,9 @@ CONTAINS
      END IF
      Handle % Perm => Variable % Perm
 
+     ! The scratch space for each thread. This must be done outside the parallel regions.
+     CALL ListAllocVariableHandleWork( Handle, ThreadWork )
+
      IF(PRESENT(Found)) Found = Handle % Found
 
    END SUBROUTINE ListInitElementVariable
@@ -9202,10 +9380,11 @@ CONTAINS
 !> Get a scalar field (e.g. potential or pressure) at the integration point.
 !> Works with different types of fields.
 !------------------------------------------------------------------------------
-   FUNCTION ListGetElementScalarSolution( Handle, Basis, Element, Found, &
+   FUNCTION ListGetElementScalarSolution( HandleIn, Basis, Element, Found, &
        GaussPoint, dof  ) RESULT ( Val )
 
-     TYPE(VariableHandle_t) :: Handle
+     TYPE(VariableHandle_t), TARGET :: HandleIn
+     TYPE(VariableHandle_t), POINTER :: Handle
      REAL(KIND=dp), OPTIONAL :: Basis(:)
      TYPE( Element_t), POINTER, OPTIONAL :: Element
      INTEGER, OPTIONAL :: GaussPoint
@@ -9217,6 +9396,8 @@ CONTAINS
      INTEGER :: i,j, k, n
      INTEGER, POINTER :: Indexes(:)
      LOGICAL :: SameElement
+
+     Handle => ListThreadVariableHandle( HandleIn )
 
      Val = 0.0_dp
 
@@ -9303,7 +9484,7 @@ CONTAINS
            Handle % ActiveElement = ALL( Handle % Indexes(1:n) /= 0 )
            IF(.NOT. Handle % ActiveElement ) RETURN
          ELSE
-           Handle % Indexes(1:n) = [(i,i=1,4)]
+           Handle % Indexes(1:n) = Indexes(1:n)
            Handle % ActiveElement = .TRUE.
          END IF
        END IF
@@ -9327,9 +9508,10 @@ CONTAINS
 !> Get a scalar field (e.g. potential or pressure) at the integration points.
 !> Works with different types of fields. Vectorized version.
 !------------------------------------------------------------------------------
-   FUNCTION ListGetElementScalarSolutionVec( Handle, ngp, Basis, Element, Found, dof  ) RESULT ( Vals )
+   FUNCTION ListGetElementScalarSolutionVec( HandleIn, ngp, Basis, Element, Found, dof  ) RESULT ( Vals )
 
-     TYPE(VariableHandle_t) :: Handle
+     TYPE(VariableHandle_t), TARGET :: HandleIn
+     TYPE(VariableHandle_t), POINTER :: Handle
      INTEGER :: ngp
      REAL(KIND=dp), OPTIONAL :: Basis(:,:)
      TYPE( Element_t), POINTER, OPTIONAL :: Element
@@ -9340,6 +9522,8 @@ CONTAINS
      TYPE( Element_t), POINTER :: pElement
      INTEGER :: i,j, k, n
      INTEGER, POINTER :: Indexes(:)
+
+     Handle => ListThreadVariableHandle( HandleIn )
 
      NULLIFY(Vals)
 
@@ -9371,9 +9555,7 @@ CONTAINS
      END IF
 
      IF( Handle % ipN < ngp ) THEN
-       IF( Handle % ipN > 0 ) THEN
-         DEALLOCATE( Handle % ipValues )
-       END IF
+       IF( ASSOCIATED( Handle % ipValues ) ) DEALLOCATE( Handle % ipValues )
        ALLOCATE( Handle % ipValues(ngp) )
        Handle % ipValues(1:ngp) = 0.0_dp
        Handle % ipN = ngp
@@ -9457,9 +9639,10 @@ CONTAINS
 !> Get a vector field (e.g. velocity or displacement) at the integration points.
 !> Works with different types of fields. Vectorized version.
 !------------------------------------------------------------------------------
-   FUNCTION ListGetElementVectorSolutionVec( Handle, ngp, dim, Basis, Element, Found  ) RESULT ( Vals )
+   FUNCTION ListGetElementVectorSolutionVec( HandleIn, ngp, dim, Basis, Element, Found  ) RESULT ( Vals )
 
-     TYPE(VariableHandle_t) :: Handle
+     TYPE(VariableHandle_t), TARGET :: HandleIn
+     TYPE(VariableHandle_t), POINTER :: Handle
      INTEGER :: ngp, dim
      REAL(KIND=dp), OPTIONAL :: Basis(:,:)
      TYPE( Element_t), POINTER, OPTIONAL :: Element
@@ -9469,6 +9652,8 @@ CONTAINS
      TYPE( Element_t), POINTER :: pElement
      INTEGER :: i,j, k, n, dof
      INTEGER, POINTER :: Indexes(:)
+
+     Handle => ListThreadVariableHandle( HandleIn )
 
      NULLIFY(Vals)
 
@@ -9493,13 +9678,11 @@ CONTAINS
        Handle % Element => pElement
      END IF
 
-     IF( Handle % ipN < ngp ) THEN
-       IF( Handle % ipN > 0 ) THEN
-         DEALLOCATE( Handle % ipValues3D )
-       END IF
+     IF( Handle % ipN3D < ngp ) THEN
+       IF( ASSOCIATED( Handle % ipValues3D ) ) DEALLOCATE( Handle % ipValues3D )
        ALLOCATE( Handle % ipValues3D(ngp,Handle % dofs) )
        Handle % ipValues3D(1:ngp,1:Handle % Dofs) = 0.0_dp
-       Handle % ipN = ngp
+       Handle % ipN3D = ngp
      END IF
 
      ! If variable is defined on gauss points return that instead
@@ -9574,11 +9757,12 @@ CONTAINS
 !> Get a vector field (e.g. velocity or displacement) at the integration point.
 !> Works with different types of fields.
 !------------------------------------------------------------------------------
-   FUNCTION ListGetElementVectorSolution( Handle, Basis, Element, Found, GaussPoint, &
+   FUNCTION ListGetElementVectorSolution( HandleIn, Basis, Element, Found, GaussPoint, &
        dofs  ) &
        RESULT ( Val3D )
 
-     TYPE(VariableHandle_t) :: Handle
+     TYPE(VariableHandle_t), TARGET :: HandleIn
+     TYPE(VariableHandle_t), POINTER :: Handle
      REAL(KIND=dp), OPTIONAL :: Basis(:)
      TYPE( Element_t), POINTER, OPTIONAL :: Element
      INTEGER, OPTIONAL :: GaussPoint
@@ -9587,6 +9771,8 @@ CONTAINS
      REAL(KIND=dp) :: Val3D(3)
 
      INTEGER :: dof, Ldofs
+
+     Handle => ListThreadVariableHandle( HandleIn )
 
      Val3D = 0.0_dp
 

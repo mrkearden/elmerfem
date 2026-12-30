@@ -3513,6 +3513,7 @@ CONTAINS
   ! (InterpolateVarToVarReduced)
   SUBROUTINE SwitchMesh(Model, Solver, OldMesh, NewMesh)
 
+    USE MeshInterpolationInterface, ONLY : InterpolateMeshToMesh
     IMPLICIT NONE
 
     TYPE(Model_t) :: Model
@@ -3537,24 +3538,6 @@ CONTAINS
     CHARACTER(LEN=MAX_NAME_LEN) :: SolverName, WorkName
     TYPE(ParEnv_t), POINTER :: ParEnvSave
     TYPE(ParEnv_t), POINTER :: SParMatrixDesc
-
-    INTERFACE
-       SUBROUTINE InterpolateMeshToMesh( OldMesh, NewMesh, OldVariables, &
-            NewVariables, UseQuadrantTree, Projector, MaskName, UnfoundNodes )
-         !------------------------------------------------------------------------------
-         USE Lists
-         USE SParIterComm
-         USE Interpolation
-         USE CoordinateSystems
-         !-------------------------------------------------------------------------------
-         TYPE(Mesh_t), TARGET  :: OldMesh, NewMesh
-         TYPE(Variable_t), POINTER, OPTIONAL :: OldVariables, NewVariables
-         LOGICAL, OPTIONAL :: UseQuadrantTree
-         LOGICAL, POINTER, OPTIONAL :: UnfoundNodes(:)
-         TYPE(Projector_t), POINTER, OPTIONAL :: Projector
-         CHARACTER(LEN=*),OPTIONAL :: MaskName
-       END SUBROUTINE InterpolateMeshToMesh
-    END INTERFACE
 
     SolverName = "SwitchMesh"
     Debug = .FALSE.
@@ -6747,7 +6730,8 @@ CONTAINS
         WorkReal = 0.0_dp
         WorkPerm = [(i,i=1,n)]
         CALL VariableRemove(Mesh % Variables, "isoline id", .TRUE.)
-        CALL VariableAdd(Mesh % Variables, Mesh, NULL(), "isoline id", 1, WorkReal, WorkPerm)
+        ! Keyword arguments since nvfortran rejects NULL() as a positional argument here
+        CALL VariableAdd(Mesh % Variables, Mesh, Name="isoline id", DOFs=1, Values=WorkReal, Perm=WorkPerm)
         NULLIFY(WorkPerm, WorkReal) ! new variables points to these allocations
       END IF ! end onside
 
