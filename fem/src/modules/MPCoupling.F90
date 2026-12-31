@@ -328,7 +328,7 @@ SUBROUTINE MPCoupling( Model, Solver, dt, TransientSimulation )
     DEALLOCATE( UniqueNodes, Weights )
   END DO
 
-  CALL CRS_SortMatrix( CMat )
+  CALL CRS_SortMatrix( CMat, .TRUE. )
   A % ConstraintMatrix => CMat
   CALL Info('MPCoupling', 'Built ConstraintMatrix with ' // TRIM(I2S(TotalConstraintRows)) // ' rows.', Level=5)
 
