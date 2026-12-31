@@ -9040,7 +9040,7 @@ SUBROUTINE NTSContactSurface( Model, Solver, dt, TransientSimulation )
   NoPairs = ListGetInteger( Params, 'Number of Surface Contact Pairs', Found )
   IF ( .NOT. Found ) NoPairs = 1
   ALLOCATE( IsSlave(Mesh % NumberOfNodes) )
-  XiTol = 0.02_dp
+  XiTol = 0.15_dp   ! nodes offset from a curved master fall between facets
 
   DO ipair = 1, NoPairs
     SlaveBody = NINT( PairValue( 'Contact Slave Body', -1.0_dp ) )
