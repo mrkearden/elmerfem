@@ -7705,8 +7705,11 @@ SUBROUTINE NTSContactSolver( Model, Solver, dt, TransientSimulation )
     CAncN = 0;  CAncW = 0.0_dp;  CAncOK = .FALSE.
     PAncN = 0;  PAncW = 0.0_dp;  PAncOK = .FALSE.
     LastTime = CurTime
-  ELSE IF ( ABS( CurTime - LastTime ) > 0.0_dp ) THEN
+  ELSE IF ( CurTime > LastTime ) THEN
     CAncN = PAncN;  CAncW = PAncW;  CAncOK = PAncOK       ! commit previous step
+    LastTime = CurTime
+  ELSE IF ( CurTime < LastTime ) THEN
+    PAncN = CAncN;  PAncW = CAncW;  PAncOK = CAncOK       ! step rejected: roll back
     LastTime = CurTime
   END IF
 

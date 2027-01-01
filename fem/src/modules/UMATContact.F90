@@ -5,6 +5,10 @@
 ! Solver keywords:
 !   Before Linsolve = "UMATContact" "UMATContact"
 !   After Linsolve  = "UMATContact" "UMATContactUpdate"
+!   Number of Contact Pairs   = Integer (default 1)
+! Pair n uses the keywords below with " n" appended, e.g. "Contact Slave BC 2".
+! Pair 1 may omit the number. Stiffness and search distance without a number
+! are the defaults for all pairs.
 !   Contact Slave BC          = Integer (boundary condition number)
 !   Contact Master BC         = Integer
 !   Contact Penalty Stiffness = Real    (force/length per slave node)
@@ -61,6 +65,7 @@ FUNCTION UMATContact( Model, Solver, A, b, x, n, DOFs, Norm ) RESULT(stat)
   REAL(KIND=dp) :: kn, Search, xs(3), xs0(3), w(3), BestW(3), nv(3), BestN(3), n0(3), q(3)
   REAL(KIND=dp) :: g, BestG, Dist, BestDist, side, Bv(12), gRef, lo(3), hi(3), e1(3), e2(3), mv(3), area2
   LOGICAL :: Found
+  INTEGER :: ipair, NoPairs
   INTEGER, PARAMETER :: Sub8(3,6) = RESHAPE( (/ 1,5,8, 5,2,6, 6,3,7, 7,4,8, 5,6,7, 5,7,8 /), (/3,6/) )
 
   stat = 0
@@ -84,19 +89,29 @@ FUNCTION UMATContact( Model, Solver, A, b, x, n, DOFs, Norm ) RESULT(stat)
     Tcur = GetTime()
   END IF
 
-  SlaveBC  = ListGetInteger( Params, 'Contact Slave BC', Found )
-  IF ( .NOT. Found ) CALL Fatal('UMATContact', 'Missing "Contact Slave BC"')
-  MasterBC = ListGetInteger( Params, 'Contact Master BC', Found )
-  IF ( .NOT. Found ) CALL Fatal('UMATContact', 'Missing "Contact Master BC"')
-  kn = ListGetConstReal( Params, 'Contact Penalty Stiffness', Found )
-  IF ( .NOT. Found ) CALL Fatal('UMATContact', 'Missing "Contact Penalty Stiffness"')
-  Search = ListGetConstReal( Params, 'Contact Search Distance', Found )
+  NoPairs = ListGetInteger( Params, 'Number of Contact Pairs', Found )
+  IF ( .NOT. Found ) NoPairs = 1
+
+  ALLOCATE( IsSlave(Mesh % NumberOfNodes), Tri(3, 6*Mesh % NumberOfBoundaryElements) )
+
+  DO ipair = 1, NoPairs
+
+  SlaveBC = ListGetInteger( Params, PairKey('Contact Slave BC'), Found )
+  IF ( .NOT. Found .AND. ipair == 1 ) SlaveBC = ListGetInteger( Params, 'Contact Slave BC', Found )
+  IF ( .NOT. Found ) CALL Fatal('UMATContact', 'Missing '//PairKey('Contact Slave BC'))
+  MasterBC = ListGetInteger( Params, PairKey('Contact Master BC'), Found )
+  IF ( .NOT. Found .AND. ipair == 1 ) MasterBC = ListGetInteger( Params, 'Contact Master BC', Found )
+  IF ( .NOT. Found ) CALL Fatal('UMATContact', 'Missing '//PairKey('Contact Master BC'))
+  kn = ListGetConstReal( Params, PairKey('Contact Penalty Stiffness'), Found )
+  IF ( .NOT. Found ) kn = ListGetConstReal( Params, 'Contact Penalty Stiffness', Found )
+  IF ( .NOT. Found ) CALL Fatal('UMATContact', 'Missing '//PairKey('Contact Penalty Stiffness'))
+  Search = ListGetConstReal( Params, PairKey('Contact Search Distance'), Found )
+  IF ( .NOT. Found ) Search = ListGetConstReal( Params, 'Contact Search Distance', Found )
   IF ( .NOT. Found ) Search = 5.0_dp
   sTag = Model % BCs(SlaveBC) % Tag
   mTag = Model % BCs(MasterBC) % Tag
 
   ! Master faces split into triangles; slave node flags
-  ALLOCATE( IsSlave(Mesh % NumberOfNodes), Tri(3, 6*Mesh % NumberOfBoundaryElements) )
   IsSlave = .FALSE.
   nTri = 0
   DO t = 1, Mesh % NumberOfBoundaryElements
@@ -198,12 +213,24 @@ FUNCTION UMATContact( Model, Solver, A, b, x, n, DOFs, Norm ) RESULT(stat)
     END DO
   END DO
 
-  IF ( A % FORMAT == MATRIX_LIST ) CALL List_ToCRSMatrix( A )
-
-  WRITE( Message, '(A,I0,A,ES11.3)' ) 'slave nodes in contact: ', nActive, ', deepest gap ', gRef
+  WRITE( Message, '(A,I0,A,I0,A,ES11.3)' ) 'pair ', ipair, ': slave nodes in contact: ', &
+      nActive, ', deepest gap ', gRef
   CALL Info( 'UMATContact', Message, Level=4 )
 
+  DEALLOCATE( P0, P, Cen, Rad )
+  END DO   ! ipair
+
+  IF ( A % FORMAT == MATRIX_LIST ) CALL List_ToCRSMatrix( A )
+
 CONTAINS
+
+  FUNCTION PairKey( base ) RESULT( key )
+    CHARACTER(LEN=*) :: base
+    CHARACTER(LEN=:), ALLOCATABLE :: key
+    CHARACTER(LEN=16) :: num
+    WRITE( num, '(I0)' ) ipair
+    key = base // ' ' // TRIM(num)
+  END FUNCTION PairKey
 
   LOGICAL FUNCTION IsFixedDof( dof_id )
     INTEGER :: dof_id
@@ -231,4 +258,4 @@ CONTAINS
     r(3) = a1(1)*a2(2) - a1(2)*a2(1)
   END FUNCTION Cross
 
-END FUNCTION UNATContact
+END FUNCTION UMATContact
