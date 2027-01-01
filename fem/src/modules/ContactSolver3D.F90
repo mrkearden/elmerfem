@@ -7538,6 +7538,8 @@ SUBROUTINE NTSContactSolver3D( Model, Solver, dt, TransientSimulation )
   REAL(KIND=dp) :: fwa(3), fwB(3), Pc(3), Xa(3), dvc(3), Xr(3), gtv(3), gtr(3), gtn, Flim
   REAL(KIND=dp) :: fxa(3), fxp(3), Nf(4), Floc(12), Kloc(12,12), Tm(3,3), that(3), fnrm(3)
   LOGICAL :: fFound
+  ! With a UMAT, ElasticSolver solves for the displacement INCREMENT
+  LOGICAL :: Incremental
   ! Snapshot of matrix structure / companion arrays (see "Structure change" below)
   INTEGER, ALLOCATABLE :: OldRows(:), OldCols(:)
   REAL(KIND=dp), ALLOCATABLE :: OldMass(:), OldDamp(:), OldBulk(:)
@@ -7557,6 +7559,8 @@ SUBROUTINE NTSContactSolver3D( Model, Solver, dt, TransientSimulation )
   !----------------------------------------------------------------------------
   Mesh => Solver % Mesh
   IF ( .NOT. ASSOCIATED(Mesh) ) RETURN
+
+  Incremental = ListCheckPresentAnyMaterial( Model, 'UMAT Subroutine' )
 
   DispVar => VariableGet( Mesh % Variables, 'Displacement' )
   IF ( .NOT. ASSOCIATED(DispVar) ) THEN
@@ -8077,6 +8081,8 @@ SUBROUTINE NTSContactSolver3D( Model, Solver, dt, TransientSimulation )
         END DO
       END DO
       g_ref = SlGn(i) - dotU
+      ! Increment formulation: the RHS is the residual at the current iterate
+      IF ( Incremental ) g_ref = SlGn(i)
 
       DO k = 1, 4
         DO a = 1, 3
@@ -8170,6 +8176,7 @@ SUBROUTINE NTSContactSolver3D( Model, Solver, dt, TransientSimulation )
         END DO
         gtv = MATMUL( Tm, dvc )
         gtr = MATMUL( Tm, Xr )
+        IF ( Incremental ) gtr = gtv          ! residual at the current iterate
         gtn = SQRT( SUM( gtv * gtv ) )
 
         IF ( k_t * gtn <= Flim ) THEN

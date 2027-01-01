@@ -7559,6 +7559,8 @@ SUBROUTINE NTSContactSolver( Model, Solver, dt, TransientSimulation )
   REAL(KIND=dp) :: fwa1, fwa2, fxi, fxi2, Pc(2), Xa(2), dvc(2), Xr(2), gt, gtr, Flim, fs
   REAL(KIND=dp) :: fxa(2), fxp(2), Nf(3), Floc(6), Kloc(6,6)
   LOGICAL :: fFound
+  ! With a UMAT, ElasticSolver solves for the displacement INCREMENT
+  LOGICAL :: Incremental
 
   INTEGER :: nRawSlave, nRawMaster
   INTEGER :: cHist(20), cid
@@ -7571,6 +7573,8 @@ SUBROUTINE NTSContactSolver( Model, Solver, dt, TransientSimulation )
   !----------------------------------------------------------------------------
   Mesh => Solver % Mesh
   IF ( .NOT. ASSOCIATED(Mesh) ) RETURN
+
+  Incremental = ListCheckPresentAnyMaterial( Model, 'UMAT Subroutine' )
 
   DispVar => VariableGet( Mesh % Variables, 'Displacement' )
   IF ( .NOT. ASSOCIATED(DispVar) ) THEN
@@ -8106,6 +8110,8 @@ SUBROUTINE NTSContactSolver( Model, Solver, dt, TransientSimulation )
                                    BestNy * DispVals(DoFIdx(2*k)) )
       END DO
       g_ref = BestGn - dotU
+      ! Increment formulation: the RHS is the residual at the current iterate
+      IF ( Incremental ) g_ref = BestGn
 
       DO k = 1, 3
         f_c(2*k - 1) = -k_n * g_ref * N_vec(k) * BestNx
@@ -8189,6 +8195,7 @@ SUBROUTINE NTSContactSolver( Model, Solver, dt, TransientSimulation )
       ty =  SlNx(i)
       gt  = dvc(1) * tx + dvc(2) * ty       ! elastic tangential slip
       gtr = Xr(1)  * tx + Xr(2)  * ty       ! same, at zero displacement
+      IF ( Incremental ) gtr = gt           ! residual at the current iterate
 
       IF ( k_t * ABS( gt ) <= Flim ) THEN
         !--- STICK: K_f = k_t N N^T (x) t t^T ;  RHS carries the zero-displacement part
