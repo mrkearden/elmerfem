@@ -3,8 +3,8 @@
 ! ElasticSolver AND A UMAT. In that formulation each linear solve is for the
 ! displacement INCREMENT, so the total displacement is accumulated here.
 ! Solver keywords:
-!   Before Linsolve = "PipeContact" "PipeContact"
-!   After Linsolve  = "PipeContact" "PipeContactUpdate"
+!   Before Linsolve = "UMATContact" "UMATContact"
+!   After Linsolve  = "UMATContact" "UMATContactUpdate"
 !   Contact Slave BC          = Integer (boundary condition number)
 !   Contact Master BC         = Integer
 !   Contact Penalty Stiffness = Real    (force/length per slave node)
@@ -13,17 +13,17 @@
 ! or plain cutback timesteps (not step doubling), start from zero displacement.
 ! The contact side of a master face is the side the slave node started on.
 !------------------------------------------------------------------------------
-MODULE PipeContactState
+MODULE UMATContactState
   USE Types
   IMPLICIT NONE
   REAL(KIND=dp), ALLOCATABLE :: U(:), Ucommit(:)
   REAL(KIND=dp) :: Tcur = -HUGE(1.0_dp)
-END MODULE PipeContactState
+END MODULE UMATContactState
 
 !------------------------------------------------------------------------------
-FUNCTION PipeContactUpdate( Model, Solver, A, b, x, n, DOFs, Norm ) RESULT(stat)
+FUNCTION UMATContactUpdate( Model, Solver, A, b, x, n, DOFs, Norm ) RESULT(stat)
   USE DefUtils
-  USE PipeContactState
+  USE UMATContactState
   IMPLICIT NONE
   TYPE(Model_t) :: Model
   TYPE(Solver_t) :: Solver
@@ -36,12 +36,12 @@ FUNCTION PipeContactUpdate( Model, Solver, A, b, x, n, DOFs, Norm ) RESULT(stat)
   IF ( Solver % Variable % DOFs /= 3 ) RETURN
   IF ( INDEX( Solver % Variable % Name, 'displacement' ) == 0 ) RETURN
   IF ( ALLOCATED(U) ) U(1:n) = U(1:n) + x(1:n)
-END FUNCTION PipeContactUpdate
+END FUNCTION UMATContactUpdate
 
 !------------------------------------------------------------------------------
-FUNCTION PipeContact( Model, Solver, A, b, x, n, DOFs, Norm ) RESULT(stat)
+FUNCTION UMATContact( Model, Solver, A, b, x, n, DOFs, Norm ) RESULT(stat)
   USE DefUtils
-  USE PipeContactState
+  USE UMATContactState
   IMPLICIT NONE
   TYPE(Model_t) :: Model
   TYPE(Solver_t) :: Solver
@@ -85,11 +85,11 @@ FUNCTION PipeContact( Model, Solver, A, b, x, n, DOFs, Norm ) RESULT(stat)
   END IF
 
   SlaveBC  = ListGetInteger( Params, 'Contact Slave BC', Found )
-  IF ( .NOT. Found ) CALL Fatal('PipeContact', 'Missing "Contact Slave BC"')
+  IF ( .NOT. Found ) CALL Fatal('UMATContact', 'Missing "Contact Slave BC"')
   MasterBC = ListGetInteger( Params, 'Contact Master BC', Found )
-  IF ( .NOT. Found ) CALL Fatal('PipeContact', 'Missing "Contact Master BC"')
+  IF ( .NOT. Found ) CALL Fatal('UMATContact', 'Missing "Contact Master BC"')
   kn = ListGetConstReal( Params, 'Contact Penalty Stiffness', Found )
-  IF ( .NOT. Found ) CALL Fatal('PipeContact', 'Missing "Contact Penalty Stiffness"')
+  IF ( .NOT. Found ) CALL Fatal('UMATContact', 'Missing "Contact Penalty Stiffness"')
   Search = ListGetConstReal( Params, 'Contact Search Distance', Found )
   IF ( .NOT. Found ) Search = 5.0_dp
   sTag = Model % BCs(SlaveBC) % Tag
@@ -119,7 +119,7 @@ FUNCTION PipeContact( Model, Solver, A, b, x, n, DOFs, Norm ) RESULT(stat)
       END IF
     END IF
   END DO
-  IF ( nTri == 0 .OR. .NOT. ANY(IsSlave) ) CALL Fatal('PipeContact', 'No master faces or slave nodes found')
+  IF ( nTri == 0 .OR. .NOT. ANY(IsSlave) ) CALL Fatal('UMATContact', 'No master faces or slave nodes found')
 
   ALLOCATE( P0(3,3,nTri), P(3,3,nTri), Cen(3,nTri), Rad(nTri) )
   lo = HUGE(1.0_dp); hi = -HUGE(1.0_dp)
@@ -201,7 +201,7 @@ FUNCTION PipeContact( Model, Solver, A, b, x, n, DOFs, Norm ) RESULT(stat)
   IF ( A % FORMAT == MATRIX_LIST ) CALL List_ToCRSMatrix( A )
 
   WRITE( Message, '(A,I0,A,ES11.3)' ) 'slave nodes in contact: ', nActive, ', deepest gap ', gRef
-  CALL Info( 'PipeContact', Message, Level=4 )
+  CALL Info( 'UMATContact', Message, Level=4 )
 
 CONTAINS
 
@@ -231,4 +231,4 @@ CONTAINS
     r(3) = a1(1)*a2(2) - a1(2)*a2(1)
   END FUNCTION Cross
 
-END FUNCTION PipeContact
+END FUNCTION UNATContact
